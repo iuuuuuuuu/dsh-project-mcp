@@ -1,6 +1,10 @@
 {
   "name": "magpie-project-mcp",
   "version": "0.4.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/iuuuuuuuu/dsh-project-mcp.git"
+  },
   "description": "Project .mcp.json bridge with per-project shared MCP connections, per-session on-demand tool loading, idle release and a visual status panel",
   "type": "module",
   "main": "./index.js",

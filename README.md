@@ -1,6 +1,16 @@
-# magpie-project-mcp
+# dsh-project-mcp
 
-Magpie 项目 MCP 桥接插件（v0.4.0）：按项目共享底层 MCP 连接与子进程，每个会话独立按需加载工具列表，全项目闲置 10 分钟自动释放连接并支持用时无感唤醒，附带可视化状态面板。
+适用于 DeepSeek Harness（DSH）的项目 MCP 桥接插件（v0.4.0）：按项目共享底层 MCP 连接与子进程，每个会话独立按需加载工具列表，全项目闲置 10 分钟自动释放连接并支持用时无感唤醒，附带可视化状态面板。
+
+## 获取与安装
+
+```sh
+git clone https://github.com/iuuuuuuuu/dsh-project-mcp.git
+```
+
+在 DSH 插件管理中添加克隆得到的 `dsh-project-mcp` 本地目录。安装后请保留该目录，插件通过 `link:` 引用其中的源码。
+
+仓库已从 `magpie-project-mcp` 更名为 `dsh-project-mcp`，插件包名和配置标识仍为 `magpie-project-mcp`，已有安装无需迁移。npm 上的 `dsh-project-mcp` 是另一个项目，请勿用它安装本插件。
 
 ## 功能
 
@@ -45,6 +55,5 @@ Magpie 项目 MCP 桥接插件（v0.4.0）：按项目共享底层 MCP 连接与
 
 ## 注意
 
-- 本包通过本地目录链接（`link:`）方式安装，`install_bundle` 会链接源码所在目录，**请勿删除或移动该目录**。
 - `package.json` 的 `peerDependencies` 必须保留 `@deepseek-ai/dsh-mcp-client`、`@deepseek-ai/dsh-tools`（DSH 链接包模块解析路由据此把官方包映射到宿主自带版本）；`@modelcontextprotocol/client` 在 `getSdk()` 中优先通过与 `dsh-mcp-client` 同处 `node_modules` 目录的相对 URL 加载，确保与宿主官方客户端使用同一份物理模块实例。
 - 服务说明与按需工具目录通过 `load_tools` 工具定义的 `guidance`（`mcp:<server>:tools` 段）注入各会话系统提示，天然按会话隔离，不会串入 `default-workspace` 或其他项目的会话。
