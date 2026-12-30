@@ -1,0 +1,4 @@
+- insert:
+    - id: magpie-project-mcp
+      name: 'magpie-project-mcp'
+      config: {}

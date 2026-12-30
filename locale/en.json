@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Magpie project MCP bridge",
+    "description": "Shares one MCP connection and subprocess per project across sessions while keeping load_tools loading independent per session; auto-releases idle pools after 10 minutes and wakes on demand; wraps Windows script commands such as wechatide; ships a visual status panel."
+  }
+}

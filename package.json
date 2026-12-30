@@ -1,0 +1,42 @@
+{
+  "name": "magpie-project-mcp",
+  "version": "0.4.0",
+  "description": "Project .mcp.json bridge with per-project shared MCP connections, per-session on-demand tool loading, idle release and a visual status panel",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "core.js",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "locale"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-session-panel"
+      ]
+    }
+  },
+  "engines": {
+    "dsh": "^0.4.1-alpha.1"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-mcp-client": ">=0.4.1-alpha.1",
+    "@deepseek-ai/dsh-tools": ">=0.4.1-alpha.1",
+    "@modelcontextprotocol/client": "^2.2.0"
+  }
+}
