@@ -2,7 +2,6 @@ window.__ModuleLoader__.load({
   id: 'magpie-project-mcp',
   factory(require) {
     const React = require('react');
-    const { createPortal } = require('react-dom');
     const h = React.createElement;
 
     const NS = 'magpie-project-mcp-ui';
@@ -16,7 +15,6 @@ window.__ModuleLoader__.load({
       'scope.all': '全部会话',
       'refresh': '刷新',
       'close': '关闭',
-      'openFull': '打开完整面板',
       'summary.servers': '服务',
       'summary.connected': '已连接',
       'summary.tools': '工具总数',
@@ -66,7 +64,6 @@ window.__ModuleLoader__.load({
       'scope.all': 'All sessions',
       'refresh': 'Refresh',
       'close': 'Close',
-      'openFull': 'Open full panel',
       'summary.servers': 'Servers',
       'summary.connected': 'Connected',
       'summary.tools': 'Tools',
@@ -297,7 +294,7 @@ window.__ModuleLoader__.load({
       });
     }
 
-    function ServerCard({ server, t, defaultOpen, compact }) {
+    function ServerCard({ server, t, defaultOpen }) {
       const [open, setOpen] = React.useState(!!defaultOpen);
       const [q, setQ] = React.useState('');
       const color = statusColor(server.status);
@@ -322,12 +319,12 @@ window.__ModuleLoader__.load({
           title: open ? t('collapse') : t('expand'),
           style: {
             width: '100%', textAlign: 'left', background: 'transparent', border: 'none', cursor: 'pointer',
-            padding: compact ? '8px 10px 6px' : '10px 12px 8px', color: C.text, font: 'inherit', display: 'block',
+            padding: '10px 12px 8px', color: C.text, font: 'inherit', display: 'block',
           },
         },
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
             h(StatusDot, { color }),
-            h('span', { style: { fontWeight: 600, fontSize: compact ? 12.5 : 13.5, wordBreak: 'break-all' } }, server.rawKey || server.serverName),
+            h('span', { style: { fontWeight: 600, fontSize: 13.5, wordBreak: 'break-all' } }, server.rawKey || server.serverName),
             h(Badge, { text: t(statusKey(server.status)), color }),
             h(Badge, {
               text: t('loadingMode.' + (server.loadingMode || 'on-demand')),
@@ -361,7 +358,7 @@ window.__ModuleLoader__.load({
             : null,
         ),
         open
-          ? h('div', { style: { padding: '0 ' + (compact ? '10px' : '12px') + ' 10px', borderTop: '1px dashed ' + C.border } },
+          ? h('div', { style: { padding: '0 12px 10px', borderTop: '1px dashed ' + C.border } },
               h('div', { style: { marginTop: 8, display: 'grid', gap: 4, fontSize: 11.5 } },
                 h('div', { style: { color: C.muted, display: 'flex', gap: 6, flexWrap: 'wrap' } },
                   h('span', null, t('label.target') + ': ' + (server.transport || 'stdio')),
@@ -409,7 +406,7 @@ window.__ModuleLoader__.load({
                     },
                   })
                 : null,
-              h('div', { style: { marginTop: 8, maxHeight: compact ? 220 : 340, overflowY: 'auto', display: 'grid', gap: 6, paddingRight: 2 } },
+              h('div', { style: { marginTop: 8, maxHeight: 340, overflowY: 'auto', display: 'grid', gap: 6, paddingRight: 2 } },
                 tools.length === 0
                   ? h('div', { style: { fontSize: 11.5, color: C.muted, padding: '4px 0' } }, server.toolCount === 0 ? t('empty.tools') : t('empty.filter'))
                   : tools.map((tool) => h('div', {
@@ -452,7 +449,7 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function StatusBody({ propsSessionId, t, compact, onRequestClose }) {
+    function StatusBody({ propsSessionId, t }) {
       const [scopeAll, setScopeAll] = React.useState(!propsSessionId);
       const [search, setSearch] = React.useState('');
       const [filter, setFilter] = React.useState('all');
@@ -461,10 +458,9 @@ window.__ModuleLoader__.load({
       const { data, error, loading, refresh } = useMcpStatus(effectiveId, 3000);
 
       const sessions = data?.sessions || [];
-      const visibleSessions = sessions;
       const needle = search.trim().toLowerCase();
 
-      const sessionBlocks = visibleSessions.map((sess, idx) => {
+      const sessionBlocks = sessions.map((sess, idx) => {
         const allServers = sess.servers || [];
         const servers = allServers.filter((s) => {
           if (filter === 'connected' && s.status !== 'connected') return false;
@@ -495,66 +491,51 @@ window.__ModuleLoader__.load({
                 key: s.serverName,
                 server: s,
                 t,
-                compact,
-                defaultOpen: compact ? false : (servers.length <= 2 && i < 2 && !search && filter !== 'all'),
+                defaultOpen: servers.length <= 2 && i < 2 && !search && filter !== 'all',
               })),
         );
       });
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, minHeight: 0, flex: 1 } },
-        !compact
-          ? h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
-              propsSessionId
-                ? h('div', { style: { display: 'inline-flex', border: '1px solid ' + C.border, borderRadius: 7, overflow: 'hidden' } },
-                    h('button', {
-                      type: 'button', onClick: () => setScopeAll(false),
-                      style: segBtnStyle(!scopeAll, C),
-                    }, t('scope.current')),
-                    h('button', {
-                      type: 'button', onClick: () => setScopeAll(true),
-                      style: segBtnStyle(scopeAll, C),
-                    }, t('scope.all')),
-                  )
-                : null,
-              h('div', { style: { display: 'inline-flex', border: '1px solid ' + C.border, borderRadius: 7, overflow: 'hidden' } },
-                ['all', 'connected', 'abnormal'].map((f) => h('button', {
-                  key: f, type: 'button', onClick: () => setFilter(f),
-                  style: segBtnStyle(filter === f, C),
-                }, t('filter.' + f))),
-              ),
-              h('button', {
-                type: 'button', onClick: refresh,
-                style: { ...btnStyle(C), marginLeft: 'auto' },
-              }, t('refresh')),
-            )
-          : h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' } },
-              h('span', { style: { fontSize: 11.5, color: C.muted } },
-                sessions.length > 0
-                  ? (sessions[0].summary?.connectedServers || 0) + '/' + (sessions[0].summary?.totalServers || 0) + ' ' + t('status.connected') + ' · ' + (sessions[0].summary?.loadedTools || 0) + ' ' + t('summary.loaded')
-                  : null),
-              h('button', { type: 'button', onClick: refresh, style: { ...btnStyle(C), padding: '2px 8px', fontSize: 11 } }, t('refresh')),
-            ),
-        !compact && sessions.length > 0
-          ? h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-              h(SummaryPills, { sessions: visibleSessions, t }),
-            )
-          : null,
-        !compact
-          ? h('input', {
-              type: 'search', value: search, onChange: (e) => setSearch(e.target.value),
-              placeholder: t('search.placeholder'),
-              style: {
-                width: '100%', boxSizing: 'border-box', padding: '7px 10px', fontSize: 12.5,
-                borderRadius: 7, border: '1px solid ' + C.border, background: C.bg2, color: C.text, outline: 'none',
-              },
-            })
-          : null,
+        h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
+          propsSessionId
+            ? h('div', { style: { display: 'inline-flex', border: '1px solid ' + C.border, borderRadius: 7, overflow: 'hidden' } },
+                h('button', {
+                  type: 'button', onClick: () => setScopeAll(false),
+                  style: segBtnStyle(!scopeAll, C),
+                }, t('scope.current')),
+                h('button', {
+                  type: 'button', onClick: () => setScopeAll(true),
+                  style: segBtnStyle(scopeAll, C),
+                }, t('scope.all')),
+              )
+            : null,
+          h('div', { style: { display: 'inline-flex', border: '1px solid ' + C.border, borderRadius: 7, overflow: 'hidden' } },
+            ['all', 'connected', 'abnormal'].map((f) => h('button', {
+              key: f, type: 'button', onClick: () => setFilter(f),
+              style: segBtnStyle(filter === f, C),
+            }, t('filter.' + f))),
+          ),
+          h('button', {
+            type: 'button', onClick: refresh,
+            style: { ...btnStyle(C), marginLeft: 'auto' },
+          }, t('refresh')),
+        ),
+        sessions.length > 0 ? h(SummaryPills, { sessions, t }) : null,
+        h('input', {
+          type: 'search', value: search, onChange: (e) => setSearch(e.target.value),
+          placeholder: t('search.placeholder'),
+          style: {
+            width: '100%', boxSizing: 'border-box', padding: '7px 10px', fontSize: 12.5,
+            borderRadius: 7, border: '1px solid ' + C.border, background: C.bg2, color: C.text, outline: 'none',
+          },
+        }),
         error
           ? h('div', { role: 'status', style: { fontSize: 11.5, color: C.err } }, t(error), data ? ' ' + t('stale') : null)
           : null,
         loading || (!error && !sessions.length)
           ? h('div', { style: { fontSize: 12, color: C.muted, padding: 8 } }, t(loading ? 'loading' : scopeAll ? 'empty.all' : 'empty.session'))
-          : h('div', { style: compact ? undefined : { overflowY: 'auto', minHeight: 0, paddingRight: 2, flex: 1 } }, sessionBlocks),
+          : h('div', { style: { overflowY: 'auto', minHeight: 0, paddingRight: 2, flex: 1 } }, sessionBlocks),
       );
     }
 
@@ -577,65 +558,51 @@ window.__ModuleLoader__.load({
     }
 
     function McpModal({ onClose, sessionId, t }) {
-      const closeRef = React.useRef(null);
-      React.useEffect(() => {
-        const prevOverflow = document.body.style.overflow;
-        document.body.style.overflow = 'hidden';
-        const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); onClose(); } };
-        window.addEventListener('keydown', onKey, true);
-        try { closeRef.current?.focus(); } catch {}
-        return () => {
-          document.body.style.overflow = prevOverflow;
-          window.removeEventListener('keydown', onKey, true);
-        };
-      }, [onClose]);
+      const dialogRef = React.useRef(null);
+      React.useLayoutEffect(() => {
+        const dialog = dialogRef.current;
+        dialog.showModal();
+        return () => dialog.close();
+      }, []);
 
-      return createPortal(
-        h('div', {
-          onClick: (e) => { if (e.target === e.currentTarget) onClose(); },
-          style: {
-            position: 'fixed', inset: 0, zIndex: 2147483000,
-            background: 'rgba(0,0,0,0.42)', display: 'flex', alignItems: 'center', justifyContent: 'center',
-            padding: 20,
-          },
+      return h('dialog', {
+        ref: dialogRef, 'aria-label': t('modal.title'),
+        onCancel: (e) => { e.preventDefault(); onClose(); },
+        onKeyDown: (e) => { if (e.key === 'Escape') e.stopPropagation(); },
+        onClick: (e) => { if (e.target === e.currentTarget) onClose(); },
+        style: {
+          pointerEvents: 'auto', margin: 'auto', padding: 0, overflow: 'hidden',
+          width: 'min(860px, 94vw)', height: 'min(82vh, 860px)',
+          background: C.bg1, color: C.text, borderRadius: 12, border: '1px solid ' + C.border2,
         },
+      },
+        h('div', { style: { display: 'flex', flexDirection: 'column', height: '100%' } },
           h('div', {
-            role: 'dialog', 'aria-modal': 'true', 'aria-label': t('modal.title'),
             style: {
-              width: 'min(860px, 94vw)', height: 'min(82vh, 860px)',
-              background: C.bg1, color: C.text, borderRadius: 12,
-              border: '1px solid ' + C.border2, boxShadow: '0 20px 60px rgba(0,0,0,0.3)',
-              display: 'flex', flexDirection: 'column', overflow: 'hidden',
+              display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12,
+              padding: '12px 16px', borderBottom: '1px solid ' + C.border,
             },
           },
-            h('div', {
-              style: {
-                display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12,
-                padding: '12px 16px', borderBottom: '1px solid ' + C.border,
-              },
-            },
-              h('div', { style: { fontSize: 14, fontWeight: 700 } }, t('modal.title')),
-              h('button', {
-                ref: closeRef, type: 'button', onClick: onClose,
-                'aria-label': t('close'), title: t('close'),
-                style: { ...btnStyle(C), padding: '3px 10px' },
-              }, '✕'),
-            ),
-            h('div', { style: { padding: 14, display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 } },
-              h(StatusBody, { key: sessionId, propsSessionId: sessionId, t, compact: false }),
-            ),
+            h('div', { style: { fontSize: 14, fontWeight: 700 } }, t('modal.title')),
+            h('button', {
+              type: 'button', onClick: onClose,
+              'aria-label': t('close'), title: t('close'),
+              style: { ...btnStyle(C), padding: '3px 10px' },
+            }, '✕'),
+          ),
+          h('div', { style: { padding: 14, display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 } },
+            h(StatusBody, { propsSessionId: sessionId, t }),
           ),
         ),
-        document.body,
       );
     }
+
+    const headerId = (sessionId) => NS + '-header-' + sessionId;
 
     function HeaderButton(props) {
       const t = props.t || fallbackT;
       const sessionId = props.sessionId;
       const { data, error } = useMcpStatus(sessionId, 5000);
-      const [open, setOpen] = React.useState(false);
-      const onClose = React.useCallback(() => setOpen(false), []);
 
       const sessions = data?.sessions || [];
       const sum = sessions.reduce((acc, s) => ({
@@ -645,39 +612,68 @@ window.__ModuleLoader__.load({
       }), { total: 0, connected: 0, abnormal: 0 });
       const dotColor = error || sum.abnormal > 0 ? C.warn : sum.connected > 0 ? C.ok : C.idle;
 
-      return h(React.Fragment, null,
-        h('button', {
-          type: 'button',
-          title: error ? t(error) : t('button.tooltip'),
-          'aria-label': t('section.title'),
-          onClick: () => setOpen(true),
-          style: {
-            display: 'inline-flex', alignItems: 'center', gap: 5, height: 26, padding: '0 9px',
-            borderRadius: 999, border: '1px solid ' + C.border, background: C.bg2,
-            color: C.text, fontSize: 11.5, fontWeight: 500, cursor: 'pointer', whiteSpace: 'nowrap',
-          },
+      return h('button', {
+        id: headerId(sessionId), type: 'button',
+        title: error ? t(error) : t('button.tooltip'),
+        'aria-label': t('section.title'),
+        'aria-haspopup': 'dialog',
+        onClick: () => setDialogSession(sessionId),
+        style: {
+          display: 'inline-flex', alignItems: 'center', gap: 5, height: 26, padding: '0 9px',
+          borderRadius: 999, border: '1px solid ' + C.border, background: C.bg2,
+          color: C.text, fontSize: 11.5, fontWeight: 500, cursor: 'pointer', whiteSpace: 'nowrap',
         },
-          h(StatusDot, { color: dotColor, size: 7 }),
-          h('span', null, 'MCP'),
-          sum.total > 0 ? h('span', { style: { fontSize: 10.5, color: C.muted } }, String(sum.total)) : null,
-        ),
-        open ? h(McpModal, { onClose, sessionId, t }) : null,
+      },
+        h(StatusDot, { color: dotColor, size: 7 }),
+        h('span', null, 'MCP'),
+        sum.total > 0 ? h('span', { style: { fontSize: 10.5, color: C.muted } }, String(sum.total)) : null,
       );
     }
 
-    function PanelSection(props) {
-      const t = props.t || fallbackT;
-      const [modalOpen, setModalOpen] = React.useState(false);
-      const onClose = React.useCallback(() => setModalOpen(false), []);
-      return h('div', { style: { padding: '2px 0 4px' } },
-        h(StatusBody, { key: props.sessionId, propsSessionId: props.sessionId, t, compact: true }),
-        h('div', { style: { marginTop: 2, display: 'flex', justifyContent: 'flex-end' } },
-          h('button', {
-            type: 'button', onClick: () => setModalOpen(true),
-            style: { ...btnStyle(C), fontSize: 11, padding: '3px 8px' },
-          }, t('openFull')),
+    // The floating session panel unmounts when dismissed. Its row and the
+    // header therefore open the same dialog outside the panel lifetime.
+    let dialogSession = null;
+    const dialogListeners = new Set();
+    function subscribeDialog(listener) {
+      dialogListeners.add(listener);
+      return () => dialogListeners.delete(listener);
+    }
+    function setDialogSession(sessionId) {
+      dialogSession = sessionId;
+      for (const notify of dialogListeners) notify();
+    }
+    const closeDialog = () => setDialogSession(null);
+    function DialogHost({ t }) {
+      const sessionId = React.useSyncExternalStore(subscribeDialog, () => dialogSession);
+      return sessionId === null ? null
+        : h(McpModal, { key: sessionId, onClose: closeDialog, sessionId, t: t || fallbackT });
+    }
+
+    function EnvironmentRow({ sessionId, presentation, dismissOverlay, t = fallbackT }) {
+      return h('div', { 'data-session-panel-row': '' },
+        h('button', {
+          type: 'button', 'data-row-part': 'body', 'aria-haspopup': 'dialog',
+          onClick: () => {
+            // The overlay row disappears. Let the dialog restore focus to this session's pill.
+            if (presentation === 'overlay') {
+              document.getElementById(headerId(sessionId))?.focus({ preventScroll: true });
+            }
+            dismissOverlay();
+            setDialogSession(sessionId);
+          },
+        },
+          h('span', { 'data-row-part': 'icon', 'aria-hidden': true },
+            h('svg', {
+              viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',
+              strokeWidth: 1.2, strokeLinecap: 'round', strokeLinejoin: 'round',
+            },
+              h('rect', { x: 1.5, y: 2, width: 13, height: 5, rx: 1.5 }),
+              h('rect', { x: 1.5, y: 9, width: 13, height: 5, rx: 1.5 }),
+              h('path', { d: 'M4 4.5h1m-1 7h1' }),
+            ),
+          ),
+          h('span', { 'data-row-part': 'content' }, t('section.title')),
         ),
-        modalOpen ? h(McpModal, { onClose, sessionId: props.sessionId, t }) : null,
       );
     }
 
@@ -706,14 +702,21 @@ window.__ModuleLoader__.load({
           }, HeaderButton),
         );
 
-        ctx.slots.inject('conversation.session.panel.section', () =>
+        ctx.slots.inject('conversation.session.panel.environment.row', () =>
           ctx.slots.register({
-            name: 'conversation.session.panel.section',
+            name: 'conversation.session.panel.environment.row',
             id: 'magpie-mcp',
             order: 20,
-            label: () => fallbackT('section.title'),
             locale: NS,
-          }, PanelSection),
+          }, EnvironmentRow),
+        );
+
+        ctx.slots.inject('shell.overlay', () =>
+          ctx.slots.register({
+            name: 'shell.overlay',
+            id: 'magpie-mcp-dialog',
+            locale: NS,
+          }, DialogHost),
         );
       },
     };
