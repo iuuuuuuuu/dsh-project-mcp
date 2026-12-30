@@ -686,18 +686,9 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
-  async function reconcileOnce(state, reason) {
-    if (state.disposed || disposed) return;
-
-    let found;
-    try {
-      found = findConfigFiles(state.startDir, options.files, options.searchParents);
-    } catch (err) {
-      safeWarn(`magpie-project-mcp: config discovery failed: ${errText(err)}`);
-      return;
-    }
-    syncWatchers(state, found);
-
+  /** Pure config read shared by live reconciliation and read-only session previews. Returns null on unreadable JSON. */
+  function readDesiredServers(startDir) {
+    const found = findConfigFiles(startDir, options.files, options.searchParents);
     const rawDesired = new Map();
     const takenRawByName = new Map();
     for (const item of found) {
@@ -706,7 +697,7 @@ export function apply(ctx, rawConfig = {}) {
         entries = parseConfigText(fs.readFileSync(item.path, 'utf8'));
       } catch (err) {
         safeWarn(`magpie-project-mcp: skip this pass, cannot parse ${item.path}: ${errText(err)}`);
-        return;
+        return null;
       }
       for (const { rawKey, entry } of entries) {
         if (entry?.disabled === true || entry?.enabled === false) continue;
@@ -720,14 +711,14 @@ export function apply(ctx, rawConfig = {}) {
         });
       }
     }
-
     const desired = new Map();
+    const invalid = new Map();
     for (const [name, { candidate, meta }] of rawDesired) {
       try {
         if (candidate.transport === 'streamable-http') new URL(candidate.url);
         desired.set(name, { resolved: candidate, signature: stableStringify(candidate), meta });
       } catch (err) {
-        state.invalid.set(name, {
+        invalid.set(name, {
           signature: stableStringify(candidate),
           lastAttemptAt: Date.now(),
           error: redactSecretText(errText(err)),
@@ -735,10 +726,25 @@ export function apply(ctx, rawConfig = {}) {
         });
       }
     }
+    return { found, desired, invalid };
+  }
 
-    for (const name of [...state.invalid.keys()]) {
-      if (!desired.has(name)) state.invalid.delete(name);
+  async function reconcileOnce(state, reason) {
+    if (state.disposed || disposed) return;
+
+    let parsed;
+    try {
+      parsed = readDesiredServers(state.startDir);
+    } catch (err) {
+      safeWarn(`magpie-project-mcp: config discovery failed: ${errText(err)}`);
+      return;
     }
+    if (!parsed) return;
+    const { found, desired, invalid } = parsed;
+    syncWatchers(state, found);
+
+    state.invalid.clear();
+    for (const [name, v] of invalid) state.invalid.set(name, v);
 
     // Detach removed or changed servers from their (possibly shared) pools.
     for (const [name, entry] of [...state.servers]) {
@@ -838,15 +844,17 @@ export function apply(ctx, rawConfig = {}) {
   // Visual status panel snapshot & HTTP API
   // ---------------------------------------------------------------------------
 
-  async function buildSnapshot(state) {
+  async function buildSnapshot(state, isPreview = false) {
     let allToolDefs = [];
-    try {
-      const toolsSvc = getToolsSvc(state);
-      if (toolsSvc) {
-        try { allToolDefs = [...toolsSvc.getAll(state.agent)]; }
-        catch { allToolDefs = [...toolsSvc.getAll()]; }
-      }
-    } catch {}
+    if (!isPreview) {
+      try {
+        const toolsSvc = getToolsSvc(state);
+        if (toolsSvc) {
+          try { allToolDefs = [...toolsSvc.getAll(state.agent)]; }
+          catch { allToolDefs = [...toolsSvc.getAll()]; }
+        }
+      } catch {}
+    }
 
     const visibleNames = new Set(allToolDefs.map((t) => t?.name).filter(Boolean));
     const descByFullName = new Map(allToolDefs.map((t) => [t?.name, t?.description || '']));
@@ -859,7 +867,7 @@ export function apply(ctx, rawConfig = {}) {
       const pool = entry?.pool || null;
       const meta = entry?.meta || invalid?.meta || { rawKey: name, sourceFile: '', target: '' };
 
-      const status = invalid ? 'failed' : (pool?.status || 'connecting');
+      const status = invalid ? 'failed' : (pool?.status || (isPreview ? 'sleeping' : 'connecting'));
       const serverError = invalid ? invalid.error : (pool && pool.status === 'failed' ? (pool.error || null) : null);
       const prefix = `mcp__${name}__`;
       const byRaw = new Map();
@@ -871,20 +879,20 @@ export function apply(ctx, rawConfig = {}) {
             rawName,
             fullName,
             description: (descByFullName.get(fullName) || item.raw.description || '').trim(),
-            loaded: visibleNames.has(fullName) || entry.toolDisposers.has(rawName),
+            loaded: visibleNames.has(fullName) || Boolean(entry.toolDisposers?.has(rawName)),
           });
         }
       }
       // Also include any loaded names not in pool.tools (e.g. while pool is sleeping with a stale catalog).
       if (entry) {
-        for (const rawName of entry.loadedToolNames) {
+        for (const rawName of (entry.loadedToolNames || [])) {
           const fullName = publicToolName(name, rawName);
           if (byRaw.has(rawName)) continue;
           byRaw.set(rawName, {
             rawName,
             fullName,
             description: (descByFullName.get(fullName) || '').trim(),
-            loaded: visibleNames.has(fullName) || entry.toolDisposers.has(rawName),
+            loaded: visibleNames.has(fullName) || Boolean(entry.toolDisposers?.has(rawName)),
           });
         }
       }
@@ -929,9 +937,96 @@ export function apply(ctx, rawConfig = {}) {
     return {
       sessionId: state.id,
       cwd: state.startDir,
+      preview: isPreview || undefined,
       sourceFiles: [...new Set(servers.map((s) => s.sourceFile).filter(Boolean))],
       summary,
       servers,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Read-only preview for sessions whose host Agent has not resumed yet
+  // ---------------------------------------------------------------------------
+
+  const sessionCwdCache = new Map();
+
+  async function resolveCwdForSession(sid) {
+    const liveState = states.get(sid);
+    if (liveState?.startDir) return liveState.startDir;
+    try {
+      const ag = ctx.get('agents')?.get?.(sid);
+      if (ag?.session?.header?.cwd) return ag.session.header.cwd;
+    } catch {}
+    try {
+      const ss = ctx.get('sessions')?.get?.(sid);
+      if (ss?.header?.cwd) return ss.header.cwd;
+    } catch {}
+    const cached = sessionCwdCache.get(sid);
+    if (cached && Date.now() - cached.at < 60000) return cached.cwd;
+    let cwd = '';
+    try {
+      const persistence = ctx.get('sessionPersistence');
+      if (persistence && typeof persistence.stat === 'function') {
+        const snap = await withTimeout(persistence.stat(sid), 4000, null);
+        cwd = snap?.header?.cwd || '';
+      }
+    } catch {}
+    if (cwd) sessionCwdCache.set(sid, { cwd, at: Date.now() });
+    return cwd;
+  }
+
+  /** Build a snapshot for a session not yet attached, reusing existing project pools without subscribing. */
+  function buildPreviewState(sid, cwd) {
+    let parsed = null;
+    try { parsed = readDesiredServers(cwd); } catch {}
+    const serversMap = new Map();
+    const invalid = parsed ? parsed.invalid : new Map();
+    for (const [name, d] of (parsed ? parsed.desired : new Map())) {
+      const poolKey = makePoolKey(d.meta.sourceFile, name, d.signature);
+      const existingPool = pools.get(poolKey) || null;
+      serversMap.set(name, {
+        serverName: name,
+        pool: existingPool,
+        signature: d.signature,
+        meta: { ...d.meta, transport: d.resolved.transport, toolLoading: d.resolved.toolLoading },
+        loadedToolNames: new Set(),
+        toolDisposers: new Map(),
+      });
+    }
+    return { id: sid, startDir: cwd, agent: null, servers: serversMap, invalid };
+  }
+
+  async function buildSnapshotForSessionId(sid) {
+    let st = states.get(sid);
+    if (st?.disposed) st = null;
+
+    // If host already has a live Agent that our plugin hasn't tracked yet, adopt it and sync immediately.
+    if (!st) {
+      try {
+        const agent = ctx.get('agents')?.get?.(sid);
+        if (agent?.ctx) {
+          ensureAgent(agent);
+          st = states.get(sid) || null;
+          if (st) await withTimeout(runReconcile(st, 'status-query'), 8000, null);
+        }
+      } catch (err) {
+        safeWarn(`magpie-project-mcp: adopt agent for status query failed: ${errText(err)}`);
+      }
+    }
+
+    if (st && !st.disposed) return buildSnapshot(st, false);
+
+    // Agent is still being resumed (or session is cold): answer with its project pool state by cwd, never an empty list.
+    const cwd = await resolveCwdForSession(sid);
+    if (cwd) return buildSnapshot(buildPreviewState(sid, cwd), true);
+
+    return {
+      sessionId: sid,
+      cwd: '',
+      preview: true,
+      sourceFiles: [],
+      summary: { totalServers: 0, connectedServers: 0, failedServers: 0, totalTools: 0, loadedTools: 0 },
+      servers: [],
     };
   }
 
@@ -959,12 +1054,18 @@ export function apply(ctx, rawConfig = {}) {
         try {
           const url = new URL(req.url || '/', 'http://127.0.0.1');
           const sid = url.searchParams.get('sessionId');
-          const allStates = [...states.values()].filter((s) => !s.disposed && (!sid || s.id === sid));
           if (url.searchParams.get('retryFailed') === '1') {
             await recoverFailedPools(true);
           }
+          if (sid) {
+            const snap = await withTimeout(buildSnapshotForSessionId(sid), 12000, null).catch(() => null);
+            const sessions = snap ? [snap] : [];
+            res.end(JSON.stringify({ ok: true, generatedAt: Date.now(), pools: pools.size, sessions }));
+            return;
+          }
+          const allStates = [...states.values()].filter((s) => !s.disposed);
           const sessions = await Promise.all(allStates.map((s) =>
-            withTimeout(buildSnapshot(s), 5000, null).catch(() => null),
+            withTimeout(buildSnapshot(s, false), 5000, null).catch(() => null),
           ));
           res.end(JSON.stringify({ ok: true, generatedAt: Date.now(), pools: pools.size, sessions: sessions.filter(Boolean) }));
         } catch (err) {
@@ -1024,10 +1125,13 @@ export function apply(ctx, rawConfig = {}) {
       closePoolConnection(pool).catch(() => {});
     }
     pools.clear();
+    sessionCwdCache.clear();
   }
 
   const rescanTimer = setInterval(() => {
     if (disposed) return;
+    const now = Date.now();
+    for (const [k, v] of sessionCwdCache) if (now - v.at > 120000) sessionCwdCache.delete(k);
     for (const state of [...states.values()]) runReconcile(state, 'interval');
     sweepIdlePools().catch((err) => safeWarn(`magpie-project-mcp: idle sweep error: ${errText(err)}`));
     recoverFailedPools(false).catch(() => {});

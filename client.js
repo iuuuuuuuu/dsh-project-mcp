@@ -141,7 +141,8 @@ window.__ModuleLoader__.load({
     }
 
     function useMcpStatus(sessionId, intervalMs) {
-      const [state, setState] = React.useState({ data: null, error: null, loading: true });
+      const curKey = sessionId || '';
+      const [state, setState] = React.useState({ key: curKey, data: null, error: null, loading: true });
       const seqRef = React.useRef(0);
       const retryRef = React.useRef(false);
       const [tick, setTick] = React.useState(0);
@@ -149,20 +150,26 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         let alive = true;
         let timer = null;
+        const effectKey = sessionId || '';
         const load = (isFirst) => {
           const seq = ++seqRef.current;
           const doRetry = retryRef.current;
           retryRef.current = false;
           const ctrl = new AbortController();
-          const timerGuard = setTimeout(() => ctrl.abort(), doRetry ? 20000 : 8000);
+          const timerGuard = setTimeout(() => ctrl.abort(), doRetry ? 20000 : 15000);
           fetchStatus(sessionId, ctrl.signal, doRetry)
             .then((json) => {
               if (!alive || seq !== seqRef.current) return;
-              setState({ data: json, error: null, loading: false });
+              setState({ key: effectKey, data: json, error: null, loading: false });
             })
             .catch((err) => {
               if (!alive || seq !== seqRef.current || err?.name === 'AbortError') return;
-              setState((prev) => ({ data: prev.data, error: err?.message || String(err), loading: false }));
+              setState((prev) => ({
+                key: effectKey,
+                data: prev.key === effectKey ? prev.data : null,
+                error: err?.message || String(err),
+                loading: false,
+              }));
             })
             .finally(() => clearTimeout(timerGuard));
           if (!isFirst) timer = setTimeout(() => load(false), intervalMs);
@@ -175,7 +182,13 @@ window.__ModuleLoader__.load({
         };
       }, [sessionId, intervalMs, tick]);
 
-      return { ...state, refresh: () => { retryRef.current = true; setTick((n) => n + 1); } };
+      const sameSession = state.key === curKey;
+      return {
+        data: sameSession ? state.data : null,
+        error: sameSession ? state.error : null,
+        loading: !sameSession || state.loading,
+        refresh: () => { retryRef.current = true; setTick((n) => n + 1); },
+      };
     }
 
     function Badge({ text, color, title }) {
