@@ -28,7 +28,11 @@ window.__ModuleLoader__.load({
       'empty.session': '当前会话未挂载项目 MCP 服务（工作目录下未找到 .mcp.json，或服务未启用）。',
       'empty.filter': '没有匹配的服务或工具。',
       'loading': '正在读取 MCP 状态…',
-      'loadFailed': '读取失败：',
+      'loadTimeout': '读取 MCP 状态超时，请刷新重试。',
+      'loadUnavailable': '暂时无法读取 MCP 状态，请稍后重试。',
+      'loadNetwork': '无法连接到 MCP 状态服务，请检查连接。',
+      'stale': '当前显示上次读取的结果。',
+      'empty.all': '暂无会话状态。',
       'status.connected': '已连接',
       'status.connecting': '连接中',
       'status.reconnecting': '重连中',
@@ -44,7 +48,8 @@ window.__ModuleLoader__.load({
       'label.source': '配置文件',
       'label.target': '连接目标',
       'label.instructions': '服务说明',
-      'label.retrying': '正在自动重连',
+      'label.retryPending': '等待重试',
+      'label.retryLater': '等待下次检查',
       'session.cwd': '工作目录',
       'noDesc': '（无描述）',
       'empty.tools': '该服务暂未列出工具（可能仍在连接或等待重连）。',
@@ -73,7 +78,11 @@ window.__ModuleLoader__.load({
       'empty.session': 'No project MCP servers mounted for this session (no .mcp.json found or none enabled).',
       'empty.filter': 'No matching servers or tools.',
       'loading': 'Loading MCP status…',
-      'loadFailed': 'Failed to load: ',
+      'loadTimeout': 'MCP status timed out. Refresh to try again.',
+      'loadUnavailable': 'MCP status is unavailable. Try again shortly.',
+      'loadNetwork': 'Cannot reach the MCP status service. Check your connection.',
+      'stale': 'Showing the last known status.',
+      'empty.all': 'No session status available.',
       'status.connected': 'Connected',
       'status.connecting': 'Connecting',
       'status.reconnecting': 'Reconnecting',
@@ -89,7 +98,8 @@ window.__ModuleLoader__.load({
       'label.source': 'Config',
       'label.target': 'Target',
       'label.instructions': 'Instructions',
-      'label.retrying': 'Auto-reconnecting',
+      'label.retryPending': 'Retry scheduled',
+      'label.retryLater': 'Waiting for next check',
       'session.cwd': 'Working directory',
       'noDesc': '(no description)',
       'empty.tools': 'No tools listed yet (still connecting or waiting to reconnect).',
@@ -130,64 +140,139 @@ window.__ModuleLoader__.load({
       return 'status.connecting';
     }
 
-    function fetchStatus(sessionId, signal, retryFailed) {
+    async function fetchStatus(sessionId, signal, retryFailed, summaryOnly) {
       let url = sessionId ? API + '?sessionId=' + encodeURIComponent(sessionId) : API;
       if (retryFailed) url += (url.includes('?') ? '&' : '?') + 'retryFailed=1';
-      return fetch(url, { cache: 'no-store', credentials: 'same-origin', signal })
-        .then((r) => {
-          if (!r.ok) throw new Error('HTTP ' + r.status);
-          return r.json();
-        });
+      if (summaryOnly) url += (url.includes('?') ? '&' : '?') + 'summary=1';
+      const response = await fetch(url, { cache: 'no-store', credentials: 'same-origin', signal });
+      return response.ok ? response.json() : null;
     }
 
-    function useMcpStatus(sessionId, intervalMs) {
-      const curKey = sessionId || '';
-      const [state, setState] = React.useState({ key: curKey, data: null, error: null, loading: true });
-      const seqRef = React.useRef(0);
-      const retryRef = React.useRef(false);
-      const [tick, setTick] = React.useState(0);
+    // Share one request and one schedule per session (empty key = all sessions).
+    function createStatusPoller(request, page) {
+      const groups = new Map();
+      const isHeader = (intervalMs) => intervalMs === 5000;
 
-      React.useEffect(() => {
-        let alive = true;
-        let timer = null;
-        const effectKey = sessionId || '';
-        const load = (isFirst) => {
-          const seq = ++seqRef.current;
-          const doRetry = retryRef.current;
-          retryRef.current = false;
-          const ctrl = new AbortController();
-          const timerGuard = setTimeout(() => ctrl.abort(), doRetry ? 20000 : 15000);
-          fetchStatus(sessionId, ctrl.signal, doRetry)
-            .then((json) => {
-              if (!alive || seq !== seqRef.current) return;
-              setState({ key: effectKey, data: json, error: null, loading: false });
-            })
-            .catch((err) => {
-              if (!alive || seq !== seqRef.current || err?.name === 'AbortError') return;
-              setState((prev) => ({
-                key: effectKey,
-                data: prev.key === effectKey ? prev.data : null,
-                error: err?.message || String(err),
-                loading: false,
-              }));
-            })
-            .finally(() => clearTimeout(timerGuard));
-          if (!isFirst) timer = setTimeout(() => load(false), intervalMs);
-        };
-        load(true);
-        return () => {
-          alive = false;
+      function createGroup(key) {
+        const listeners = new Map();
+        const initial = { key, data: null, error: null, loading: true };
+        let state = initial;
+        let summaryData = false;
+        let completedAt = null;
+        let timer, deadline, controller;
+        let manual = false;
+        let queued = false;
+
+        // Only the 5 s header subscriber can use compact snapshots.
+        const headerOnly = () => isHeader(Math.min(...listeners.values()));
+        function snapshot(intervalMs) {
+          if (!summaryData || isHeader(intervalMs)) return state;
+          return state.error ? { ...state, data: null } : initial;
+        }
+
+        function schedule() {
           clearTimeout(timer);
-          seqRef.current++;
-        };
-      }, [sessionId, intervalMs, tick]);
+          if (controller || !listeners.size || page.hidden) return;
+          if (completedAt === null) return load(false);
+          const interval = Math.min(...listeners.values());
+          const delay = Math.max(0, completedAt + interval - Date.now());
+          timer = setTimeout(() => load(false), delay);
+        }
 
-      const sameSession = state.key === curKey;
+        async function load(retry) {
+          clearTimeout(timer);
+          if (!listeners.size || (page.hidden && !retry)) return;
+          if (controller) {
+            if (retry && !manual) queued = true;
+            return;
+          }
+          manual = retry;
+          const summaryOnly = headerOnly();
+          controller = new AbortController();
+          const { signal } = controller;
+          let timedOut = false;
+          deadline = setTimeout(() => { timedOut = true; controller.abort(); }, retry ? 20000 : 15000);
+          let data;
+          let error = null;
+          try {
+            const json = await request(key, signal, retry, summaryOnly);
+            if (json?.ok === true && Array.isArray(json.sessions)) data = json;
+            else error = 'loadUnavailable';
+          } catch (err) {
+            error = err instanceof SyntaxError ? 'loadUnavailable' : 'loadNetwork';
+          } finally {
+            clearTimeout(deadline);
+            controller = null;
+          }
+          if (!listeners.size) return;
+          if (!signal.aborted || timedOut) {
+            completedAt = summaryOnly && !headerOnly() ? null : Date.now();
+            if (timedOut) error = 'loadTimeout';
+            if (!error) summaryData = summaryOnly;
+            state = { key, data: error ? state.data : data, error, loading: false };
+            for (const [publish, ms] of listeners) publish(snapshot(ms));
+          }
+          if (queued) {
+            queued = false;
+            return load(true);
+          }
+          schedule();
+        }
+
+        function onVisibility() {
+          clearTimeout(timer);
+          completedAt = null;
+          if (!page.hidden) return load(false);
+          if (!manual) {
+            clearTimeout(deadline);
+            controller?.abort();
+          }
+        }
+
+        page.addEventListener('visibilitychange', onVisibility);
+        return {
+          refresh: () => load(true),
+          subscribe(intervalMs, listener) {
+            if (!isHeader(intervalMs) && headerOnly()) completedAt = null;
+            listeners.set(listener, intervalMs);
+            listener(snapshot(intervalMs));
+            // Let a panel mounting in the same commit upgrade the first request.
+            if (isHeader(intervalMs) && listeners.size === 1) Promise.resolve().then(schedule);
+            else schedule();
+            return () => {
+              if (!listeners.delete(listener)) return;
+              if (listeners.size) {
+                schedule();
+                return;
+              }
+              groups.delete(key);
+              page.removeEventListener('visibilitychange', onVisibility);
+              clearTimeout(timer);
+              clearTimeout(deadline);
+              controller?.abort();
+            };
+          },
+        };
+      }
+
       return {
-        data: sameSession ? state.data : null,
-        error: sameSession ? state.error : null,
-        loading: !sameSession || state.loading,
-        refresh: () => { retryRef.current = true; setTick((n) => n + 1); },
+        subscribe(key, intervalMs, listener) {
+          if (!groups.has(key)) groups.set(key, createGroup(key));
+          return groups.get(key).subscribe(intervalMs, listener);
+        },
+        refresh: (key) => groups.get(key)?.refresh(),
+      };
+    }
+
+    const statusPoller = createStatusPoller(fetchStatus, document);
+
+    function useMcpStatus(sessionId, intervalMs) {
+      const key = sessionId || '';
+      const [state, setState] = React.useState(null);
+      React.useEffect(() => statusPoller.subscribe(key, intervalMs, setState), [key, intervalMs]);
+      return {
+        ...(state?.key === key ? state : { data: null, error: null, loading: true }),
+        refresh: () => statusPoller.refresh(key),
       };
     }
 
@@ -280,9 +365,9 @@ window.__ModuleLoader__.load({
               h('div', { style: { marginTop: 8, display: 'grid', gap: 4, fontSize: 11.5 } },
                 h('div', { style: { color: C.muted, display: 'flex', gap: 6, flexWrap: 'wrap' } },
                   h('span', null, t('label.target') + ': ' + (server.transport || 'stdio')),
-                  server.attempt
+                  server.nextRetryAtMs || (server.status === 'failed' && server.attempt > 0)
                     ? h('span', { style: { color: C.warn } },
-                        t('label.retrying') + ' (' + server.attempt + (server.maxAttempts ? '/' + server.maxAttempts : '') + ')')
+                        server.nextRetryAtMs ? t('label.retryPending') : t('label.retryLater'))
                     : null,
                 ),
                 server.sourceFile
@@ -312,7 +397,7 @@ window.__ModuleLoader__.load({
                     },
                   }, server.error)
                 : null,
-              (server.tools || []).length > 6
+              (server.tools || []).length > 6 || q
                 ? h('input', {
                     type: 'search',
                     value: q,
@@ -372,20 +457,18 @@ window.__ModuleLoader__.load({
       const [search, setSearch] = React.useState('');
       const [filter, setFilter] = React.useState('all');
 
-      React.useEffect(() => { setScopeAll(!propsSessionId); }, [propsSessionId]);
-
       const effectiveId = !scopeAll && propsSessionId ? propsSessionId : undefined;
       const { data, error, loading, refresh } = useMcpStatus(effectiveId, 3000);
 
       const sessions = data?.sessions || [];
       const visibleSessions = sessions;
+      const needle = search.trim().toLowerCase();
 
       const sessionBlocks = visibleSessions.map((sess, idx) => {
         const allServers = sess.servers || [];
         const servers = allServers.filter((s) => {
           if (filter === 'connected' && s.status !== 'connected') return false;
           if (filter === 'abnormal' && !(s.status === 'failed' || s.status === 'error' || s.status === 'reconnecting')) return false;
-          const needle = search.trim().toLowerCase();
           if (!needle) return true;
           const hitServer = (s.rawKey || s.serverName).toLowerCase().includes(needle) || (s.instructions || '').toLowerCase().includes(needle) || (s.target || '').toLowerCase().includes(needle);
           const hitTool = (s.tools || []).some((x) => (x.rawName || '').toLowerCase().includes(needle) || (x.description || '').toLowerCase().includes(needle));
@@ -448,7 +531,7 @@ window.__ModuleLoader__.load({
               h('span', { style: { fontSize: 11.5, color: C.muted } },
                 sessions.length > 0
                   ? (sessions[0].summary?.connectedServers || 0) + '/' + (sessions[0].summary?.totalServers || 0) + ' ' + t('status.connected') + ' · ' + (sessions[0].summary?.loadedTools || 0) + ' ' + t('summary.loaded')
-                  : t('loading')),
+                  : null),
               h('button', { type: 'button', onClick: refresh, style: { ...btnStyle(C), padding: '2px 8px', fontSize: 11 } }, t('refresh')),
             ),
         !compact && sessions.length > 0
@@ -467,10 +550,10 @@ window.__ModuleLoader__.load({
             })
           : null,
         error
-          ? h('div', { style: { fontSize: 11.5, color: C.err } }, t('loadFailed') + error)
+          ? h('div', { role: 'status', style: { fontSize: 11.5, color: C.err } }, t(error), data ? ' ' + t('stale') : null)
           : null,
-        loading && !data
-          ? h('div', { style: { fontSize: 12, color: C.muted, padding: 8 } }, t('loading'))
+        loading || (!error && !sessions.length)
+          ? h('div', { style: { fontSize: 12, color: C.muted, padding: 8 } }, t(loading ? 'loading' : scopeAll ? 'empty.all' : 'empty.session'))
           : h('div', { style: compact ? undefined : { overflowY: 'auto', minHeight: 0, paddingRight: 2, flex: 1 } }, sessionBlocks),
       );
     }
@@ -539,7 +622,7 @@ window.__ModuleLoader__.load({
               }, '✕'),
             ),
             h('div', { style: { padding: 14, display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 } },
-              h(StatusBody, { propsSessionId: sessionId, t, compact: false }),
+              h(StatusBody, { key: sessionId, propsSessionId: sessionId, t, compact: false }),
             ),
           ),
         ),
@@ -550,7 +633,7 @@ window.__ModuleLoader__.load({
     function HeaderButton(props) {
       const t = props.t || fallbackT;
       const sessionId = props.sessionId;
-      const { data } = useMcpStatus(sessionId, 5000);
+      const { data, error } = useMcpStatus(sessionId, 5000);
       const [open, setOpen] = React.useState(false);
       const onClose = React.useCallback(() => setOpen(false), []);
 
@@ -558,14 +641,14 @@ window.__ModuleLoader__.load({
       const sum = sessions.reduce((acc, s) => ({
         total: acc.total + (s.summary?.totalServers || 0),
         connected: acc.connected + (s.summary?.connectedServers || 0),
-        abnormal: acc.abnormal + (s.summary?.failedServers || 0) + (s.servers || []).filter((x) => x.status === 'reconnecting').length,
+        abnormal: acc.abnormal + (s.summary?.failedServers || 0) + (s.summary?.reconnectingServers ?? (s.servers || []).filter((x) => x.status === 'reconnecting').length),
       }), { total: 0, connected: 0, abnormal: 0 });
-      const dotColor = sum.abnormal > 0 ? C.warn : sum.connected > 0 ? C.ok : C.idle;
+      const dotColor = error || sum.abnormal > 0 ? C.warn : sum.connected > 0 ? C.ok : C.idle;
 
       return h(React.Fragment, null,
         h('button', {
           type: 'button',
-          title: t('button.tooltip'),
+          title: error ? t(error) : t('button.tooltip'),
           'aria-label': t('section.title'),
           onClick: () => setOpen(true),
           style: {
@@ -587,7 +670,7 @@ window.__ModuleLoader__.load({
       const [modalOpen, setModalOpen] = React.useState(false);
       const onClose = React.useCallback(() => setModalOpen(false), []);
       return h('div', { style: { padding: '2px 0 4px' } },
-        h(StatusBody, { propsSessionId: props.sessionId, t, compact: true }),
+        h(StatusBody, { key: props.sessionId, propsSessionId: props.sessionId, t, compact: true }),
         h('div', { style: { marginTop: 2, display: 'flex', justifyContent: 'flex-end' } },
           h('button', {
             type: 'button', onClick: () => setModalOpen(true),

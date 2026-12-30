@@ -23,6 +23,7 @@ const HASH_LENGTH = 12;
 const DEFAULT_TOOL_CALL_TIMEOUT_MS = 60000;
 const STARTUP_TIMEOUT_MS = 45000;
 const CLOSE_TIMEOUT_MS = 12000;
+const BACKOFF_MS = [2000, 4000, 8000, 16000, 30000];
 
 function errText(err) {
   if (!err) return 'unknown error';
@@ -113,6 +114,10 @@ export function apply(ctx, rawConfig = {}) {
   const states = new Map();
   /** Shared connection pools keyed by config file path + serverName + config signature. */
   const pools = new Map();
+  const watchers = new Map(); // directory -> one watcher with all interested sessions
+  const baseNames = new Set(options.files.map((file) => path.basename(file).toLowerCase()));
+  const pendingAgents = new Set();
+  let initTimer;
   let disposed = false;
 
   const safeWarn = (msg) => { try { ctx.logger.warn(msg); } catch {} };
@@ -163,12 +168,11 @@ export function apply(ctx, rawConfig = {}) {
     return `${path.resolve(sourceFile || '')}::${serverName}::${signature}`;
   }
 
-  function createPool(key, serverName, resolved, signature, meta) {
+  function createPool(key, serverName, resolved, meta) {
     return {
       key,
       serverName,
       resolved,
-      signature,
       meta: { ...meta, transport: resolved.transport, toolLoading: resolved.toolLoading },
       client: null,
       transport: null,
@@ -176,7 +180,6 @@ export function apply(ctx, rawConfig = {}) {
       status: 'connecting', // connecting | connected | reconnecting | failed | sleeping
       error: null,
       attempt: 0,
-      maxAttempts: 0,
       connectedAt: 0,
       sleepingAt: 0,
       tools: new Map(), // rawName -> { raw, definition }
@@ -187,7 +190,9 @@ export function apply(ctx, rawConfig = {}) {
       waking: null,
       refreshing: null,
       retryTimer: null,
+      nextRetryAtMs: 0,
       lastAutoRetryAt: 0,
+      lastManualRetryAt: 0,
       closeChain: Promise.resolve(),
       closing: false,
       retired: false,
@@ -272,39 +277,38 @@ export function apply(ctx, rawConfig = {}) {
   function syncAllSubscribers(pool) {
     for (const state of [...pool.subscribers]) {
       if (state.disposed) continue;
-      for (const [name, entry] of state.servers) {
-        if (entry.pool === pool) {
-          try { syncSessionEntry(state, name, entry); } catch (err) {
-            safeWarn(`magpie-project-mcp: sync session ${state.id} tools for ${name} failed: ${errText(err)}`);
-          }
-        }
+      const entry = state.servers.get(pool.serverName);
+      if (entry?.pool !== pool) continue;
+      try { syncSessionEntry(state, pool.serverName, entry); } catch (err) {
+        safeWarn(`magpie-project-mcp: sync session ${state.id} tools for ${pool.serverName} failed: ${errText(err)}`);
       }
     }
   }
 
   function clearPoolRetryTimer(pool) {
-    if (pool.retryTimer) { clearTimeout(pool.retryTimer); pool.retryTimer = null; }
+    clearTimeout(pool.retryTimer);
+    pool.retryTimer = null;
+    pool.nextRetryAtMs = 0;
   }
 
   function schedulePoolRetry(pool, delayMs) {
     if (pool.retired || pool.closing || disposed || pool.subscribers.size === 0) return;
-    if (pool.retryTimer || pool.waking) return;
-    clearPoolRetryTimer(pool);
+    if (pool.retryTimer || pool.waking || !delayMs) return;
+    pool.nextRetryAtMs = Date.now() + delayMs;
     pool.retryTimer = setTimeout(() => {
-      pool.retryTimer = null;
-      if (pool.retired || pool.subscribers.size === 0 || pool.status === 'connected' || pool.status === 'sleeping') return;
-      ensurePoolLive(pool).catch(() => {});
-    }, Math.max(500, delayMs));
+      clearPoolRetryTimer(pool);
+      if (pool.status === 'failed' || pool.status === 'reconnecting') startBackgroundConnect(pool);
+    }, delayMs);
     pool.retryTimer.unref?.();
   }
 
   async function doOpenPool(pool) {
-    if (pool.retired || pool.closing || disposed) throw new Error(`MCP pool ${pool.serverName} is closed`);
-    if (pool.subscribers.size === 0) throw new Error(`MCP server ${pool.serverName} has no active session subscribers`);
-
     const sdk = await getSdk();
-    if (pool.closeChain) await pool.closeChain.catch(() => {});
+    await pool.closeChain;
     if (pool.client || pool.transport) await closePoolConnection(pool);
+    if (pool.retired || disposed || !pool.subscribers.size) {
+      throw new Error(`MCP pool ${pool.serverName} is closed`);
+    }
 
     const generationAbort = new AbortController();
     pool.generationAbort = generationAbort;
@@ -322,7 +326,7 @@ export function apply(ctx, rawConfig = {}) {
     });
     const current = client;
     client.onclose = () => {
-      if (pool.closing || pool.retired || pool.client !== current || generationAbort.signal.aborted) return;
+      if (pool.status !== 'connected' || pool.retired || pool.client !== current || generationAbort.signal.aborted) return;
       handlePoolLost(pool, 'connection closed', current);
     };
     client.onerror = () => { /* non-fatal transport notifications are handled via reconnect/call retry */ };
@@ -342,8 +346,6 @@ export function apply(ctx, rawConfig = {}) {
     }
     pool.client = client;
     pool.transport = transport;
-    pool.status = pool.everConnected ? 'reconnecting' : 'connecting';
-    pool.error = null;
 
     try {
       await withTimeoutReject(
@@ -355,6 +357,9 @@ export function apply(ctx, rawConfig = {}) {
         throw new Error('connection superseded during startup');
       }
       const rawTools = await withTimeoutReject(fetchAllTools(client), 35000, 'tools/list timed out');
+      if (generationAbort.signal.aborted || pool.client !== client || pool.retired) {
+        throw new Error('connection superseded during tool discovery');
+      }
       const nextMap = buildToolMap(pool, rawTools);
       const rawInstr = (client.getInstructions?.() || '').trimEnd();
 
@@ -374,24 +379,8 @@ export function apply(ctx, rawConfig = {}) {
       safeInfo(`magpie-project-mcp: shared pool ${pool.serverName} connected (${config.transport}, ${pool.tools.size} tools, ${pool.subscribers.size} session subscriber(s))`);
       return client;
     } catch (err) {
-      const cleanError = redactSecretText(errText(err));
-      if (pool.client === client) {
-        pool.status = 'failed';
-        pool.error = cleanError;
-        pool.attempt = (pool.attempt || 0) + 1;
-      }
-      if (pool.client === client) {
-        pool.client = null;
-        pool.transport = null;
-        pool.generationAbort = null;
-      }
-      await closeSpecificClient(client, transport, generationAbort).catch(() => {});
-      if (!pool.retired && pool.subscribers.size > 0 && pool.status !== 'sleeping') {
-        // Backoff auto retry (max ~30s interval); on-demand calls still trigger immediate wake.
-        const delay = Math.min(30000, 1000 * 2 ** Math.min(pool.attempt, 5));
-        schedulePoolRetry(pool, delay);
-      }
-      throw new Error(cleanError);
+      if (pool.client === client) await closePoolConnection(pool, client);
+      throw err;
     }
   }
 
@@ -399,29 +388,39 @@ export function apply(ctx, rawConfig = {}) {
     if (pool.retired || disposed) return Promise.reject(new Error(`MCP server ${pool.serverName} connection pool is closed`));
     if (pool.status === 'connected' && pool.client && !pool.client.transport?.closed) return Promise.resolve(pool.client);
     if (pool.waking) return pool.waking;
-    pool.waking = doOpenPool(pool).finally(() => { pool.waking = null; });
+    clearPoolRetryTimer(pool);
+    pool.status = pool.everConnected ? 'reconnecting' : 'connecting';
+    pool.error = null;
+    pool.waking = doOpenPool(pool).catch((err) => {
+      const reason = redactSecretText(errText(err));
+      if (!pool.retired && !disposed) {
+        pool.status = 'failed';
+        pool.error = reason;
+        pool.attempt++;
+        pool.lastAutoRetryAt = Date.now();
+      }
+      throw new Error(reason);
+    }).finally(() => {
+      pool.waking = null;
+      if (pool.status === 'failed') schedulePoolRetry(pool, BACKOFF_MS[pool.attempt - 1]);
+    });
     return pool.waking;
   }
 
-  async function reconnectPool(pool) {
-    clearPoolRetryTimer(pool);
-    pool.status = 'reconnecting';
-    await closePoolConnection(pool).catch(() => {});
-    return ensurePoolLive(pool);
+  function startBackgroundConnect(pool) {
+    ensurePoolLive(pool).catch((err) => {
+      if (!pool.retired && !disposed) safeWarn(`magpie-project-mcp: ${pool.serverName} connection failed: ${errText(err)}`);
+    });
   }
 
   function handlePoolLost(pool, reason, clientRef) {
-    if (pool.retired || pool.closing || disposed || pool.subscribers.size === 0) return;
-    if (clientRef && pool.client !== clientRef) return;
+    if (pool.retired || disposed || pool.status !== 'connected' || pool.client !== clientRef) return;
     pool.status = 'reconnecting';
     pool.error = reason;
     pool.lastAutoRetryAt = Date.now();
-    closePoolConnection(pool, clientRef || null)
-      .catch(() => {})
-      .finally(() => {
-        syncAllSubscribers(pool);
-        schedulePoolRetry(pool, 1000);
-      });
+    closePoolConnection(pool, clientRef).then(() => {
+      if (pool.status === 'reconnecting') schedulePoolRetry(pool, 1000);
+    }).catch((err) => safeWarn(`magpie-project-mcp: disconnect failed: ${errText(err)}`));
   }
 
   function schedulePoolToolsRefresh(pool, client) {
@@ -468,17 +467,20 @@ export function apply(ctx, rawConfig = {}) {
     pool.inFlight = (pool.inFlight || 0) + 1;
     pool.lastUsedAt = Date.now();
     try {
-      await ensurePoolLive(pool);
+      const client = await ensurePoolLive(pool);
+      exec?.signal?.throwIfAborted?.();
       try {
         return await rawCallOnce(pool, rawName, args, exec);
-      } catch (firstErr) {
-        try { exec?.signal?.throwIfAborted?.(); } catch (abortErr) { throw abortErr; }
-        const msg = errText(firstErr);
-        // Retry once on a fresh connection when the transport/session was lost mid-flight.
-        if (!/session|closed|disconnect|ECONNRESET|EPIPE|network|fetch failed|transport|socket/i.test(msg)) throw firstErr;
-        safeInfo(`magpie-project-mcp: ${pool.serverName}/${rawName} hit connection/session error, reconnecting once: ${redactSecretText(msg)}`);
-        await reconnectPool(pool);
-        return await rawCallOnce(pool, rawName, args, exec);
+      } catch (err) {
+        exec?.signal?.throwIfAborted?.();
+        const msg = errText(err);
+        const rejected = pool.transport?.sessionId && (err?.status === 404 ||
+          (err?.status === 400 && /session|not initialized/i.test(err?.data?.text)));
+        if (pool.client === client && !rejected &&
+            !/session (?:expired|not found|closed)|connection (?:closed|lost)|disconnected|ECONNRESET|EPIPE|fetch failed|socket hang up/i.test(msg)) throw err;
+        // A dropped reply does not mean the server did not commit the operation.
+        handlePoolLost(pool, 'connection lost during call', client);
+        throw new Error(`MCP ${pool.serverName}/${rawName}: outcome unknown after disconnect; check the result before retrying (${redactSecretText(msg)})`);
       }
     } finally {
       pool.inFlight = Math.max(0, (pool.inFlight || 1) - 1);
@@ -518,6 +520,7 @@ export function apply(ctx, rawConfig = {}) {
   function syncSessionEntry(state, name, entry) {
     if (state.disposed || entry.disposed) return;
     const pool = entry.pool;
+    entry.needsSync = true;
     const toolsSvc = getToolsSvc(state);
     if (!toolsSvc) return;
     const isOnDemand = pool.meta.toolLoading !== 'eager';
@@ -554,6 +557,7 @@ export function apply(ctx, rawConfig = {}) {
         safeWarn(`magpie-project-mcp: could not register ${name}/${rn} in session ${state.id}: ${errText(err)}`);
       }
     }
+    entry.needsSync = entry.toolDisposers.size !== want.size;
   }
 
   async function handleLoadTools(state, name, pool, args, exec) {
@@ -571,6 +575,9 @@ export function apply(ctx, rawConfig = {}) {
     } catch (err) {
       const cleanError = redactSecretText(errText(err));
       throw new Error(`MCP server ${name} is currently unreachable (auto-reconnect failed): ${cleanError}`);
+    }
+    if (state.disposed || entry.disposed || state.servers.get(name) !== entry) {
+      throw new Error(`MCP server ${name} is no longer configured for this session`);
     }
 
     const unknown = requested.filter((n) => !pool.tools.has(n));
@@ -633,62 +640,98 @@ export function apply(ctx, rawConfig = {}) {
       .catch((err) => safeWarn(`magpie-project-mcp: retire pool error: ${errText(err)}`));
   }
 
-  function scheduleReconcile(state, reason) {
-    if (state.disposed || disposed) return;
-    clearTimeout(state.debounceTimer);
-    state.debounceTimer = setTimeout(() => {
-      state.debounceTimer = null;
-      runReconcile(state, reason);
-    }, reason === 'init' ? 0 : options.watchDebounceMs);
-    state.debounceTimer.unref?.();
+  function flushInitialScans() {
+    clearTimeout(initTimer);
+    initTimer = null;
+    const batch = [...pendingAgents];
+    pendingAgents.clear();
+    reconcileBatch(batch);
   }
 
-  function runReconcile(state, reason) {
-    if (state.disposed || disposed) return Promise.resolve();
-    state.queue = state.queue.then(
-      () => reconcileOnce(state, reason),
-      () => reconcileOnce(state, reason),
-    ).catch((err) => {
-      safeWarn(`magpie-project-mcp: reconcile error: ${errText(err)}`);
-    });
-    return state.queue;
+  function scheduleInitialScan(state) {
+    pendingAgents.add(state);
+    if (initTimer) return;
+    initTimer = setTimeout(flushInitialScans, 0);
+    initTimer.unref?.();
   }
 
-  function syncWatchers(state, found) {
-    const wanted = new Set();
-    if (state.startDir && fs.existsSync(state.startDir)) wanted.add(path.resolve(state.startDir));
-    for (const f of found) wanted.add(path.resolve(f.dir));
+  function stopWatching(dir, record) {
+    if (watchers.get(dir) !== record) return;
+    watchers.delete(dir);
+    clearTimeout(record.timer);
+    for (const state of record.sessions) state.watchedDirs.delete(dir);
+    record.sessions.clear();
+    record.watcher.close();
+  }
 
-    const baseNames = new Set(options.files.map((f) => path.basename(f).toLowerCase()));
-
-    for (const [dir, watcher] of state.watchers) {
-      if (!wanted.has(dir)) {
-        try { watcher.close(); } catch {}
-        state.watchers.delete(dir);
-      }
+  function syncWatchers(state, wanted) {
+    for (const dir of state.watchedDirs) {
+      if (wanted.has(dir)) continue;
+      state.watchedDirs.delete(dir);
+      const record = watchers.get(dir);
+      record.sessions.delete(state);
+      if (!record.sessions.size) stopWatching(dir, record);
     }
     for (const dir of wanted) {
-      if (state.watchers.has(dir)) continue;
+      if (state.watchedDirs.has(dir)) continue;
+      let record = watchers.get(dir);
+      if (!record) {
+        record = { sessions: new Set(), watcher: null, timer: null };
+        try {
+          record.watcher = fs.watch(dir, { persistent: false }, (_event, filename) => {
+            if (watchers.get(dir) !== record || disposed) return;
+            if (filename && !baseNames.has(String(filename).toLowerCase())) return;
+            clearTimeout(record.timer);
+            record.timer = setTimeout(() => reconcileBatch([...record.sessions]), options.watchDebounceMs);
+            record.timer.unref?.();
+          });
+          record.watcher.on('error', (err) => {
+            safeWarn(`magpie-project-mcp: watch error on ${dir}: ${errText(err)}`);
+            stopWatching(dir, record);
+          });
+          watchers.set(dir, record);
+        } catch (err) {
+          safeWarn(`magpie-project-mcp: cannot watch ${dir}: ${errText(err)}`);
+          continue;
+        }
+      }
+      record.sessions.add(state);
+      state.watchedDirs.add(dir);
+    }
+  }
+
+  function discover(startDir) {
+    return findConfigFiles(startDir, options.files, options.searchParents);
+  }
+
+  // Only a single synchronous pass shares discovery and parse results. A later
+  // pass always sees a replacement file, even if its mtime and size are unchanged.
+  function reconcileBatch(batch) {
+    const byCwd = new Map();
+    const bySources = new Map();
+    for (const state of batch) {
+      if (disposed || state.disposed) continue;
+      const { startDir } = state;
       try {
-        const watcher = fs.watch(dir, { persistent: false }, (_event, filename) => {
-          if (state.disposed || disposed) return;
-          if (!filename || baseNames.has(String(filename).toLowerCase())) scheduleReconcile(state, 'watch');
-        });
-        watcher.on('error', (err) => {
-          safeWarn(`magpie-project-mcp: watch error on ${dir}: ${errText(err)}`);
-          try { watcher.close(); } catch {}
-          state.watchers.delete(dir);
-        });
-        state.watchers.set(dir, watcher);
+        if (!byCwd.has(startDir)) {
+          const found = discover(startDir);
+          const dirs = new Set(found.map((file) => file.dir));
+          if (startDir && fs.existsSync(startDir)) dirs.add(path.resolve(startDir));
+          const key = JSON.stringify(found.map((file) => file.path));
+          if (!bySources.has(key)) bySources.set(key, readDesiredServers(found));
+          byCwd.set(startDir, { dirs, parsed: bySources.get(key) });
+        }
+        const { dirs, parsed } = byCwd.get(startDir);
+        syncWatchers(state, dirs);
+        if (parsed) reconcileOnce(state, parsed);
       } catch (err) {
-        safeWarn(`magpie-project-mcp: cannot watch ${dir}: ${errText(err)}`);
+        safeWarn(`magpie-project-mcp: reconcile error: ${errText(err)}`);
       }
     }
   }
 
-  /** Pure config read shared by live reconciliation and read-only session previews. Returns null on unreadable JSON. */
-  function readDesiredServers(startDir) {
-    const found = findConfigFiles(startDir, options.files, options.searchParents);
+  /** Return null on torn writes so no subscriber loses its working tools. */
+  function readDesiredServers(found) {
     const rawDesired = new Map();
     const takenRawByName = new Map();
     for (const item of found) {
@@ -716,7 +759,8 @@ export function apply(ctx, rawConfig = {}) {
     for (const [name, { candidate, meta }] of rawDesired) {
       try {
         if (candidate.transport === 'streamable-http') new URL(candidate.url);
-        desired.set(name, { resolved: candidate, signature: stableStringify(candidate), meta });
+        const key = makePoolKey(meta.sourceFile, name, stableStringify(candidate));
+        desired.set(name, { resolved: candidate, key, meta });
       } catch (err) {
         invalid.set(name, {
           signature: stableStringify(candidate),
@@ -726,51 +770,35 @@ export function apply(ctx, rawConfig = {}) {
         });
       }
     }
-    return { found, desired, invalid };
+    return { desired, invalid };
   }
 
-  async function reconcileOnce(state, reason) {
-    if (state.disposed || disposed) return;
-
-    let parsed;
-    try {
-      parsed = readDesiredServers(state.startDir);
-    } catch (err) {
-      safeWarn(`magpie-project-mcp: config discovery failed: ${errText(err)}`);
-      return;
-    }
-    if (!parsed) return;
-    const { found, desired, invalid } = parsed;
-    syncWatchers(state, found);
-
-    state.invalid.clear();
-    for (const [name, v] of invalid) state.invalid.set(name, v);
+  function reconcileOnce(state, { desired, invalid }) {
+    // Read-only after parsing; disposing one subscriber must not mutate the shared map.
+    state.invalid = invalid;
 
     // Detach removed or changed servers from their (possibly shared) pools.
     for (const [name, entry] of [...state.servers]) {
       const d = desired.get(name);
-      if (!d || d.signature !== entry.signature) {
+      if (!d || d.key !== entry.pool.key) {
         detachSessionEntry(state, name, entry);
-        if (d) state.invalid.delete(name);
       }
     }
 
     // Attach new servers to the project's shared pool (creating the pool if needed).
     for (const [name, d] of desired) {
       let entry = state.servers.get(name);
-      const isNew = !entry;
-      if (isNew) {
-        const poolKey = makePoolKey(d.meta.sourceFile, name, d.signature);
-        let pool = pools.get(poolKey);
-        if (!pool || pool.retired) {
-          pool = createPool(poolKey, name, d.resolved, d.signature, d.meta);
-          pools.set(poolKey, pool);
+      if (!entry) {
+        let pool = pools.get(d.key);
+        const newPool = !pool || pool.retired;
+        if (newPool) {
+          pool = createPool(d.key, name, d.resolved, d.meta);
+          pools.set(d.key, pool);
         }
         pool.subscribers.add(state);
         entry = {
           serverName: name,
           pool,
-          signature: d.signature,
           meta: { ...d.meta, transport: d.resolved.transport, toolLoading: d.resolved.toolLoading },
           loadedToolNames: new Set(),
           loaderDispose: null,
@@ -782,11 +810,13 @@ export function apply(ctx, rawConfig = {}) {
         try { syncSessionEntry(state, name, entry); } catch (err) {
           safeWarn(`magpie-project-mcp: initial tool registration failed for ${name}: ${errText(err)}`);
         }
-        ensurePoolLive(pool).catch(() => { /* pool status & retry handle failure */ });
+        if (newPool) startBackgroundConnect(pool);
         safeInfo(`magpie-project-mcp: session ${state.id} subscribed to shared pool ${name} (now ${pool.subscribers.size} subscriber(s))`);
-      } else {
-        // Idempotent re-sync in case previous register failed or tools refreshed.
-        try { syncSessionEntry(state, name, entry); } catch {}
+      } else if (entry.needsSync) {
+        // Catalogue changes sync subscribers directly. Only retry incomplete registrations.
+        try { syncSessionEntry(state, name, entry); } catch (err) {
+          safeWarn(`magpie-project-mcp: tool sync failed for ${name}: ${errText(err)}`);
+        }
       }
     }
   }
@@ -825,18 +855,28 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
-  async function recoverFailedPools(immediate = false) {
-    if (disposed) return;
-    for (const pool of [...pools.values()]) {
-      if (pool.retired || pool.subscribers.size === 0 || pool.waking) continue;
+  function retryFailed(scope) {
+    const now = Date.now();
+    for (const pool of scope) {
+      if (pool.retired || pool.waking || !pool.subscribers.size) continue;
       if (pool.status !== 'failed' && pool.status !== 'reconnecting') continue;
+      if (now - pool.lastManualRetryAt < 2000) continue;
+      pool.lastManualRetryAt = now;
+      startBackgroundConnect(pool);
+    }
+  }
+
+  // Only exhausted pools use the slow recovery path. Never race a pending retry.
+  async function recoverFailedPools() {
+    for (const pool of pools.values()) {
+      if (disposed || pool.retired || pool.waking || pool.retryTimer || pool.status !== 'failed') continue;
       const now = Date.now();
-      const minGap = immediate ? 2000 : Math.max(30000, options.failedRetryMs);
-      if (now - (pool.lastAutoRetryAt || 0) < minGap) continue;
-      const isHttp = pool.meta.transport === 'streamable-http' || /^https?:\/\//i.test(pool.meta.target || '');
-      if (isHttp && !(await probeHttpReachable(pool.meta.target))) continue;
+      if (now - pool.lastAutoRetryAt < Math.max(30000, options.failedRetryMs)) continue;
       pool.lastAutoRetryAt = now;
-      ensurePoolLive(pool).catch(() => {});
+      if (pool.meta.transport === 'streamable-http' && !(await probeHttpReachable(pool.meta.target))) continue;
+      if (pool.status === 'failed' && !pool.retired && !pool.waking && !pool.retryTimer && pool.lastAutoRetryAt === now) {
+        startBackgroundConnect(pool);
+      }
     }
   }
 
@@ -844,7 +884,23 @@ export function apply(ctx, rawConfig = {}) {
   // Visual status panel snapshot & HTTP API
   // ---------------------------------------------------------------------------
 
-  async function buildSnapshot(state, isPreview = false) {
+  function buildSnapshot(state, summaryOnly) {
+    const isPreview = !state.agent;
+    const summary = {
+      totalServers: state.servers.size + state.invalid.size,
+      connectedServers: 0,
+      reconnectingServers: 0,
+      failedServers: state.invalid.size,
+    };
+    for (const { pool } of state.servers.values()) {
+      if (pool?.status === 'connected') summary.connectedServers++;
+      if (pool?.status === 'reconnecting') summary.reconnectingServers++;
+      if (pool?.status === 'failed' || pool?.status === 'error') summary.failedServers++;
+    }
+    const base = { sessionId: state.id, preview: isPreview || undefined, summary };
+    // A collapsed header needs connection counts, not tool scopes or descriptions.
+    if (summaryOnly) return base;
+
     let allToolDefs = [];
     if (!isPreview) {
       try {
@@ -869,7 +925,6 @@ export function apply(ctx, rawConfig = {}) {
 
       const status = invalid ? 'failed' : (pool?.status || (isPreview ? 'sleeping' : 'connecting'));
       const serverError = invalid ? invalid.error : (pool && pool.status === 'failed' ? (pool.error || null) : null);
-      const prefix = `mcp__${name}__`;
       const byRaw = new Map();
 
       if (pool) {
@@ -910,8 +965,8 @@ export function apply(ctx, rawConfig = {}) {
         status: status || 'connecting',
         error: serverError,
         attempt: pool?.attempt || 0,
-        maxAttempts: pool?.maxAttempts || 0,
-        nextRetryAtMs: 0,
+        maxAttempts: pool?.retryTimer ? BACKOFF_MS.length : 0,
+        nextRetryAtMs: pool?.nextRetryAtMs || 0,
         connectedAt: pool?.connectedAt || 0,
         sleepingSince: status === 'sleeping' ? (pool?.sleepingAt || 0) : 0,
         lastUsedAt: pool?.lastUsedAt || 0,
@@ -927,19 +982,12 @@ export function apply(ctx, rawConfig = {}) {
     }
 
     servers.sort((a, b) => a.serverName.localeCompare(b.serverName));
-    const summary = {
-      totalServers: servers.length,
-      connectedServers: servers.filter((s) => s.status === 'connected').length,
-      failedServers: servers.filter((s) => s.status === 'failed' || s.status === 'error').length,
-      totalTools: servers.reduce((n, s) => n + s.toolCount, 0),
-      loadedTools: servers.reduce((n, s) => n + s.loadedToolCount, 0),
-    };
+    summary.totalTools = servers.reduce((n, s) => n + s.toolCount, 0);
+    summary.loadedTools = servers.reduce((n, s) => n + s.loadedToolCount, 0);
     return {
-      sessionId: state.id,
+      ...base,
       cwd: state.startDir,
-      preview: isPreview || undefined,
       sourceFiles: [...new Set(servers.map((s) => s.sourceFile).filter(Boolean))],
-      summary,
       servers,
     };
   }
@@ -963,31 +1011,24 @@ export function apply(ctx, rawConfig = {}) {
     } catch {}
     const cached = sessionCwdCache.get(sid);
     if (cached && Date.now() - cached.at < 60000) return cached.cwd;
-    let cwd = '';
-    try {
-      const persistence = ctx.get('sessionPersistence');
-      if (persistence && typeof persistence.stat === 'function') {
-        const snap = await withTimeout(persistence.stat(sid), 4000, null);
-        cwd = snap?.header?.cwd || '';
-      }
-    } catch {}
+    const persistence = ctx.get('sessionPersistence');
+    if (typeof persistence?.stat !== 'function') return '';
+    const snap = await withTimeoutReject(persistence.stat(sid), 4000, 'session lookup timed out');
+    const cwd = snap?.header?.cwd || '';
     if (cwd) sessionCwdCache.set(sid, { cwd, at: Date.now() });
     return cwd;
   }
 
   /** Build a snapshot for a session not yet attached, reusing existing project pools without subscribing. */
   function buildPreviewState(sid, cwd) {
-    let parsed = null;
-    try { parsed = readDesiredServers(cwd); } catch {}
+    const parsed = readDesiredServers(discover(cwd));
+    if (!parsed) throw new Error('Unable to read project MCP configuration');
     const serversMap = new Map();
-    const invalid = parsed ? parsed.invalid : new Map();
-    for (const [name, d] of (parsed ? parsed.desired : new Map())) {
-      const poolKey = makePoolKey(d.meta.sourceFile, name, d.signature);
-      const existingPool = pools.get(poolKey) || null;
+    const { invalid, desired } = parsed;
+    for (const [name, d] of desired) {
       serversMap.set(name, {
         serverName: name,
-        pool: existingPool,
-        signature: d.signature,
+        pool: pools.get(d.key) || null,
         meta: { ...d.meta, transport: d.resolved.transport, toolLoading: d.resolved.toolLoading },
         loadedToolNames: new Set(),
         toolDisposers: new Map(),
@@ -996,7 +1037,7 @@ export function apply(ctx, rawConfig = {}) {
     return { id: sid, startDir: cwd, agent: null, servers: serversMap, invalid };
   }
 
-  async function buildSnapshotForSessionId(sid) {
+  async function stateForSessionId(sid) {
     let st = states.get(sid);
     if (st?.disposed) st = null;
 
@@ -1007,27 +1048,20 @@ export function apply(ctx, rawConfig = {}) {
         if (agent?.ctx) {
           ensureAgent(agent);
           st = states.get(sid) || null;
-          if (st) await withTimeout(runReconcile(st, 'status-query'), 8000, null);
         }
       } catch (err) {
         safeWarn(`magpie-project-mcp: adopt agent for status query failed: ${errText(err)}`);
       }
     }
 
-    if (st && !st.disposed) return buildSnapshot(st, false);
+    if (st && !st.disposed) {
+      if (pendingAgents.has(st)) flushInitialScans();
+      return st;
+    }
 
-    // Agent is still being resumed (or session is cold): answer with its project pool state by cwd, never an empty list.
+    // A cold session can only reference pools from its own configuration.
     const cwd = await resolveCwdForSession(sid);
-    if (cwd) return buildSnapshot(buildPreviewState(sid, cwd), true);
-
-    return {
-      sessionId: sid,
-      cwd: '',
-      preview: true,
-      sourceFiles: [],
-      summary: { totalServers: 0, connectedServers: 0, failedServers: 0, totalTools: 0, loadedTools: 0 },
-      servers: [],
-    };
+    return buildPreviewState(sid, cwd || '');
   }
 
   function registerStatusRoute(inner) {
@@ -1051,23 +1085,23 @@ export function apply(ctx, rawConfig = {}) {
           'cache-control': 'no-store',
           'x-content-type-options': 'nosniff',
         });
+        if (req.method === 'HEAD') { res.end(); return; }
         try {
           const url = new URL(req.url || '/', 'http://127.0.0.1');
           const sid = url.searchParams.get('sessionId');
+          const summaryOnly = url.searchParams.get('summary') === '1';
+          if (!sid && pendingAgents.size) flushInitialScans();
+          const selected = sid
+            ? [await withTimeoutReject(stateForSessionId(sid), 12000, 'session lookup timed out')]
+            : [...states.values()].filter((s) => !s.disposed);
           if (url.searchParams.get('retryFailed') === '1') {
-            await recoverFailedPools(true);
+            const scope = sid
+              ? [...selected[0].servers.values()].map((entry) => entry.pool).filter(Boolean)
+              : pools.values();
+            retryFailed(scope);
           }
-          if (sid) {
-            const snap = await withTimeout(buildSnapshotForSessionId(sid), 12000, null).catch(() => null);
-            const sessions = snap ? [snap] : [];
-            res.end(JSON.stringify({ ok: true, generatedAt: Date.now(), pools: pools.size, sessions }));
-            return;
-          }
-          const allStates = [...states.values()].filter((s) => !s.disposed);
-          const sessions = await Promise.all(allStates.map((s) =>
-            withTimeout(buildSnapshot(s, false), 5000, null).catch(() => null),
-          ));
-          res.end(JSON.stringify({ ok: true, generatedAt: Date.now(), pools: pools.size, sessions: sessions.filter(Boolean) }));
+          const sessions = selected.map((s) => buildSnapshot(s, summaryOnly));
+          res.end(JSON.stringify({ ok: true, generatedAt: Date.now(), pools: pools.size, sessions }));
         } catch (err) {
           res.end(JSON.stringify({ ok: false, error: redactSecretText(errText(err)), sessions: [] }));
         }
@@ -1086,9 +1120,7 @@ export function apply(ctx, rawConfig = {}) {
       startDir,
       servers: new Map(),
       invalid: new Map(),
-      watchers: new Map(),
-      debounceTimer: null,
-      queue: Promise.resolve(),
+      watchedDirs: new Set(),
       disposed: false,
     };
     states.set(id, state);
@@ -1097,19 +1129,17 @@ export function apply(ctx, rawConfig = {}) {
       agent.ctx.effect(() => () => cleanupAgent(state), 'magpie-project-mcp:session');
     } catch {}
 
-    scheduleReconcile(state, 'init');
+    scheduleInitialScan(state);
   }
 
   function cleanupAgent(state) {
     if (state.disposed) return;
     state.disposed = true;
-    clearTimeout(state.debounceTimer);
-    state.debounceTimer = null;
-    for (const [, watcher] of state.watchers) { try { watcher.close(); } catch {} }
-    state.watchers.clear();
+    pendingAgents.delete(state);
+    syncWatchers(state, new Set());
     for (const [name, entry] of [...state.servers]) detachSessionEntry(state, name, entry);
     state.servers.clear();
-    state.invalid.clear();
+    state.invalid = new Map();
     states.delete(state.id);
   }
 
@@ -1117,6 +1147,7 @@ export function apply(ctx, rawConfig = {}) {
     if (disposed) return;
     disposed = true;
     clearInterval(rescanTimer);
+    clearTimeout(initTimer);
     for (const state of [...states.values()]) cleanupAgent(state);
     states.clear();
     for (const pool of [...pools.values()]) {
@@ -1132,9 +1163,9 @@ export function apply(ctx, rawConfig = {}) {
     if (disposed) return;
     const now = Date.now();
     for (const [k, v] of sessionCwdCache) if (now - v.at > 120000) sessionCwdCache.delete(k);
-    for (const state of [...states.values()]) runReconcile(state, 'interval');
+    reconcileBatch(states.values());
     sweepIdlePools().catch((err) => safeWarn(`magpie-project-mcp: idle sweep error: ${errText(err)}`));
-    recoverFailedPools(false).catch(() => {});
+    recoverFailedPools().catch((err) => safeWarn(`magpie-project-mcp: recovery failed: ${errText(err)}`));
   }, options.rescanIntervalMs);
   rescanTimer.unref?.();
 
