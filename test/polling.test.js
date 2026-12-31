@@ -121,3 +121,221 @@ test('manual refresh coalesces per session; hidden pages suspend automatic fetch
   assert.equal(requests[3].key, 'b');
   b();
 });
+
+test('unchanged summaries stay quiet, but configuration warnings, counts and manual refresh publish', async (t) => {
+  const { poller, requests, tick } = setup(t);
+  const updates = [];
+  const off = poller.subscribe('a', 5000, s => updates.push(s));
+  async function summary(i, configError, connectedServers = 1) {
+    await tick(i ? 5000 : 0);
+    assert.equal(requests[i].summary, true);
+    requests[i].resolve({
+      ok: true, generatedAt: i, pools: i,
+      sessions: [{ sessionId: 'a', configError, summary: { totalServers: 1, connectedServers } }],
+    });
+    await tick();
+  }
+  for (let i = 0; i < 12; i++) await summary(i);
+  assert.equal(updates.length, 2); // Initial loading + the first snapshot.
+  await summary(12, true);
+  assert.equal(updates.at(-1).data.sessions[0].configError, true);
+  await summary(13, true);
+  await summary(14, false);
+  assert.equal(updates.at(-1).data.sessions[0].configError, false);
+  await summary(15, false, 0);
+  assert.equal(updates.at(-1).data.sessions[0].summary.connectedServers, 0);
+  assert.equal(updates.length, 5);
+  await tick(5000);
+  poller.refresh('a'); // Queue a refresh behind an unchanged automatic response.
+  assert.equal(requests[16].retry, false);
+  await summary(16, false, 0);
+  assert.equal(updates.length, 5);
+  assert.equal(requests[17].retry, true);
+  await summary(17, false, 0);
+  assert.equal(updates.length, 6);
+  off();
+});
+
+test('an empty summary still upgrades to a complete snapshot when details open', async (t) => {
+  const { poller, requests, tick } = setup(t);
+  const header = poller.subscribe('a', 5000, () => {});
+  await tick();
+  requests[0].resolve({ ok: true, sessions: [] });
+  await tick();
+  const updates = [];
+  const panel = poller.subscribe('a', 3000, s => updates.push(s));
+  assert.equal(updates[0].loading, true);
+  assert.equal(requests[1].summary, false);
+  requests[1].resolve({ ok: true, sessions: [] });
+  await tick();
+  assert.equal(updates.at(-1).loading, false);
+  assert.deepEqual(updates.at(-1).data.sessions, []);
+  panel(); header();
+});
+
+test('details ignore background activity but reflect tool, source and server changes', async (t) => {
+  const { poller, requests, tick } = setup(t);
+  const updates = [];
+  const off = poller.subscribe('a', 3000, s => updates.push(s));
+  const tool = { rawName: 'read', fullName: 'files__read', description: 'Initial', loaded: false };
+  const server = { serverName: 'files', status: 'connected', sourceFile: '.mcp.json' };
+  async function details(i) {
+    if (i) await tick(3000);
+    const tools = Array.from({ length: 1023 }, (_, n) => ({ rawName: 'tool' + n, fullName: 'files__tool' + n }));
+    tools.push({ ...tool }); // A change at the end must not be missed when counts match.
+    const servers = [{ ...server, lastUsedAt: i, inFlight: i % 2, tools }];
+    const snapshot = { ok: true, generatedAt: i, sessions: [{ sessionId: 'a', servers }] };
+    requests[i].resolve(snapshot);
+    await tick();
+  }
+  for (let i = 0; i < 12; i++) await details(i);
+  assert.equal(updates.length, 2);
+  tool.description = 'Revised';
+  await details(12);
+  assert.equal(updates.at(-1).data.sessions[0].servers[0].tools.at(-1).description, 'Revised');
+  tool.loaded = true;
+  await details(13);
+  assert.equal(updates.at(-1).data.sessions[0].servers[0].tools.at(-1).loaded, true);
+  server.sourceFile = '.agents/mcp_config.json';
+  await details(14);
+  assert.equal(updates.at(-1).data.sessions[0].servers[0].sourceFile, server.sourceFile);
+  server.status = 'inactive';
+  await details(15);
+  assert.equal(updates.at(-1).data.sessions[0].servers[0].status, 'inactive');
+  server.status = 'failed';
+  server.attempt = 1;
+  await details(16);
+  server.nextRetryAtMs = 100000;
+  await details(17);
+  server.nextRetryAtMs++;
+  await details(18);
+  assert.equal(updates.length, 8);
+  assert.equal(updates.at(-1).data.generatedAt, 17); // Same retry label despite a new deadline.
+  off();
+});
+
+test('slow polls retain good data, suppress duplicate timeouts and publish recovery', async (t) => {
+  const { poller, requests, tick } = setup(t);
+  const updates = [];
+  const off = poller.subscribe('a', 3000, s => updates.push(s));
+  requests[0].resolve(success);
+  await tick();
+  for (let i = 1; i <= 2; i++) {
+    await tick(3000);
+    await tick(15000);
+    assert.equal(requests[i].signal.aborted, true);
+    assert.equal(updates.at(-1).error, 'loadTimeout');
+    assert.equal(updates.at(-1).data, success);
+  }
+  assert.equal(updates.length, 3);
+  await tick(3000);
+  await tick(14999);
+  requests[3].resolve({ ...success, generatedAt: 1 });
+  await tick();
+  assert.equal(updates.at(-1).error, null);
+  assert.equal(updates.at(-1).loading, false);
+  assert.equal(updates.length, 4);
+  await tick(2999);
+  assert.equal(requests.length, 4);
+  await tick(1);
+  assert.equal(requests.length, 5);
+  off();
+});
+
+test('preview transitions publish even when shared connection counts stay the same', async (t) => {
+  const { poller, requests, tick } = setup(t);
+  const updates = [];
+  const off = poller.subscribe('a', 3000, s => updates.push(s));
+  const summary = { totalServers: 1, connectedServers: 1 };
+  const servers = [{ serverName: 'shared', status: 'connected' }];
+  for (const preview of [true, true, undefined, true]) {
+    requests.at(-1).resolve({ ok: true, sessions: [{ sessionId: 'a', summary, servers, preview }] });
+    await tick();
+    await tick(3000);
+  }
+  assert.deepEqual(updates.slice(1).map(u => u.data.sessions[0].preview), [true, undefined, true]);
+  off();
+});
+
+test('cold configuration failures use a fixed message key and recover with or without prior data', async (t) => {
+  const { poller, requests, tick } = setup(t);
+  let state;
+  const off = poller.subscribe('a', 3000, s => { state = s; });
+  const failure = { ok: false, code: 'configError', error: 'untrusted details', sessions: [] };
+  requests[0].resolve(failure);
+  await tick();
+  assert.equal(state.error, 'configError');
+  assert.equal(state.data, null);
+  assert.equal(state.loading, false);
+  await tick(3000);
+  requests[1].resolve(success);
+  await tick();
+  assert.equal(state.error, null);
+  await tick(3000);
+  requests[2].resolve(failure);
+  await tick();
+  assert.equal(state.error, 'configError');
+  assert.equal(state.data, success);
+  await tick(3000);
+  requests[3].resolve({ ...failure, code: 'unknown' });
+  await tick();
+  assert.equal(state.error, 'loadUnavailable');
+  assert.equal(state.data, success);
+  await tick(3000);
+  requests[4].resolve(success);
+  await tick();
+  assert.equal(state.error, null);
+  off();
+});
+
+test('only the panel reports a queued or active manual refresh; success and timeout clear it', async (t) => {
+  const { poller, requests, tick } = setup(t);
+  const header = [], panel = [];
+  const offHeader = poller.subscribe('a', 5000, s => header.push(s));
+  const offPanel = poller.subscribe('a', 3000, s => panel.push(s));
+  requests[0].resolve(success);
+  await tick();
+  await tick(3000);
+  assert.equal(panel.length, 2); // The automatic request starts silently.
+  poller.refresh('a'); poller.refresh('a');
+  assert.equal(panel.length, 3);
+  assert.equal(panel.at(-1).refreshing, true);
+  assert.equal(panel.at(-1).data, success);
+  assert.equal(header.length, 2);
+  requests[1].resolve(success);
+  await tick();
+  assert.equal(requests[2].retry, true);
+  poller.refresh('a');
+  assert.equal(panel.at(-1).refreshing, true);
+  requests[2].resolve(success);
+  await tick();
+  assert.equal(requests.length, 3);
+  assert.equal(panel.at(-1).refreshing, false);
+  poller.refresh('a');
+  assert.equal(panel.at(-1).refreshing, true);
+  await tick(20000);
+  assert.equal(panel.at(-1).error, 'loadTimeout');
+  assert.equal(panel.at(-1).refreshing, false);
+  assert.equal(panel.at(-1).data, success);
+  offPanel(); offHeader();
+});
+
+test('a refresh queued behind a summary stays busy until details arrive', async (t) => {
+  const { poller, requests, tick } = setup(t);
+  const header = poller.subscribe('a', 5000, () => {});
+  await tick();
+  let state;
+  const panel = poller.subscribe('a', 3000, s => { state = s; });
+  poller.refresh('a');
+  requests[0].resolve({ ok: true, sessions: [{ sessionId: 'a', preview: true, summary: {} }] });
+  await tick();
+  assert.equal(state.refreshing, true);
+  assert.equal(state.data, null);
+  assert.equal(requests[1].summary, false);
+  assert.equal(requests[1].retry, true);
+  requests[1].resolve(success);
+  await tick();
+  assert.equal(state.refreshing, false);
+  assert.equal(state.data, success);
+  panel(); header();
+});

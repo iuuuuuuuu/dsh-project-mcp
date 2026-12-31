@@ -25,6 +25,10 @@ const STARTUP_TIMEOUT_MS = 45000;
 const CLOSE_TIMEOUT_MS = 12000;
 const BACKOFF_MS = [2000, 4000, 8000, 16000, 30000];
 
+class ProjectConfigError extends Error {
+  constructor() { super('Unable to read project MCP configuration'); }
+}
+
 function errText(err) {
   if (!err) return 'unknown error';
   return err instanceof Error ? err.message : String(err);
@@ -115,9 +119,9 @@ export function apply(ctx, rawConfig = {}) {
   /** Shared connection pools keyed by config file path + serverName + config signature. */
   const pools = new Map();
   const watchers = new Map(); // directory -> one watcher with all interested sessions
-  const baseNames = new Set(options.files.map((file) => path.basename(file).toLowerCase()));
+  const watchNames = new Set(options.files.flatMap((file) => file.toLowerCase().split(/[\\/]/)));
   const pendingAgents = new Set();
-  let initTimer;
+  let scanTask = null;
   let disposed = false;
 
   const safeWarn = (msg) => { try { ctx.logger.warn(msg); } catch {} };
@@ -140,6 +144,8 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   function buildCatalogPrompt(pool, serverName, loaderPublicName) {
+    // Catalogues are shared and replaced as a unit on connect and tools/list_changed.
+    if (pool.tools.size && pool.prompt !== null) return pool.prompt;
     const parts = [];
     if (pool.instructionsText) parts.push(pool.instructionsText);
     if (pool.tools.size > 0) {
@@ -157,7 +163,9 @@ export function apply(ctx, rawConfig = {}) {
     } else if (pool.status !== 'connected' && pool.status !== 'sleeping') {
       parts.push(`### On-demand tools from MCP server ${serverName}\n\nTool list is not available yet (status: ${pool.status}). Call ${loaderPublicName} once to connect and load tools.`);
     }
-    return parts.join('\n\n');
+    const prompt = parts.join('\n\n');
+    if (pool.tools.size) pool.prompt = prompt;
+    return prompt;
   }
 
   // ---------------------------------------------------------------------------
@@ -183,6 +191,7 @@ export function apply(ctx, rawConfig = {}) {
       connectedAt: 0,
       sleepingAt: 0,
       tools: new Map(), // rawName -> { raw, definition }
+      prompt: null,
       instructionsRaw: '',
       instructionsText: '',
       lastUsedAt: Date.now(),
@@ -253,6 +262,8 @@ export function apply(ctx, rawConfig = {}) {
     const map = new Map();
     for (const tool of rawTools || []) {
       if (!tool || typeof tool.name !== 'string' || !tool.name) continue;
+      if (pool.resolved.enabledTools && !pool.resolved.enabledTools.includes(tool.name)) continue;
+      if (pool.resolved.disabledTools?.includes(tool.name)) continue;
       // Avoid colliding with the on-demand loader tool name (official mcp-client does the same).
       if (tool.name === 'load_tools') continue;
       const publicName = publicToolName(pool.serverName, tool.name);
@@ -348,9 +359,10 @@ export function apply(ctx, rawConfig = {}) {
     pool.transport = transport;
 
     try {
+      const startup = config.startupTimeoutMs || STARTUP_TIMEOUT_MS;
       await withTimeoutReject(
-        client.connect(transport, { signal: generationAbort.signal, timeout: STARTUP_TIMEOUT_MS }),
-        STARTUP_TIMEOUT_MS + 5000,
+        client.connect(transport, { signal: generationAbort.signal, timeout: startup }),
+        startup + 5000,
         `${config.transport === 'stdio' ? 'process startup' : 'HTTP connect'} timed out`,
       );
       if (generationAbort.signal.aborted || pool.client !== client || pool.retired) {
@@ -364,6 +376,7 @@ export function apply(ctx, rawConfig = {}) {
       const rawInstr = (client.getInstructions?.() || '').trimEnd();
 
       pool.tools = nextMap;
+      pool.prompt = null;
       pool.instructionsRaw = rawInstr;
       pool.instructionsText = rawInstr ? `### MCP server: ${pool.serverName}\n\n${rawInstr}` : '';
       pool.status = 'connected';
@@ -424,21 +437,24 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   function schedulePoolToolsRefresh(pool, client) {
-    if (pool.refreshing || pool.retired || pool.closing || pool.client !== client) return;
+    if (pool.retired || pool.closing || pool.client !== client) return;
+    if (pool.refreshing) return pool.refreshing;
     pool.refreshing = (async () => {
       try {
         const rawTools = await withTimeoutReject(fetchAllTools(client), 20000, 'tools/list refresh timed out');
         if (pool.client !== client || pool.retired) return;
         pool.tools = buildToolMap(pool, rawTools);
+        pool.prompt = null;
         syncAllSubscribers(pool);
         pool.lastUsedAt = Date.now();
         safeInfo(`magpie-project-mcp: refreshed shared pool ${pool.serverName} tool list (${pool.tools.size} tools)`);
       } catch (err) {
-        safeWarn(`magpie-project-mcp: tool list refresh failed for ${pool.serverName}: ${errText(err)}`);
+        safeWarn(`magpie-project-mcp: tool list refresh failed for ${pool.serverName}: ${redactSecretText(errText(err))}`);
       } finally {
         pool.refreshing = null;
       }
     })();
+    return pool.refreshing;
   }
 
   // ---------------------------------------------------------------------------
@@ -536,7 +552,10 @@ export function apply(ctx, rawConfig = {}) {
 
     const want = new Set();
     if (isOnDemand) {
-      for (const rn of entry.loadedToolNames) if (pool.tools.has(rn)) want.add(rn);
+      for (const rn of entry.loadedToolNames) {
+        if (pool.tools.has(rn)) want.add(rn);
+        else entry.loadedToolNames.delete(rn);
+      }
     } else {
       for (const rn of pool.tools.keys()) want.add(rn);
     }
@@ -640,19 +659,25 @@ export function apply(ctx, rawConfig = {}) {
       .catch((err) => safeWarn(`magpie-project-mcp: retire pool error: ${errText(err)}`));
   }
 
-  function flushInitialScans() {
-    clearTimeout(initTimer);
-    initTimer = null;
-    const batch = [...pendingAgents];
-    pendingAgents.clear();
-    reconcileBatch(batch);
-  }
-
-  function scheduleInitialScan(state) {
-    pendingAgents.add(state);
-    if (initTimer) return;
-    initTimer = setTimeout(flushInitialScans, 0);
-    initTimer.unref?.();
+  // Merge callers in the same turn. A change during async I/O queues another pass,
+  // never an overlapping attach based on an older snapshot.
+  function requestScan(batch) {
+    if (disposed) return;
+    for (const state of batch) if (!state.disposed) pendingAgents.add(state);
+    if (!scanTask && pendingAgents.size) {
+      scanTask = Promise.resolve().then(async () => {
+        try {
+          while (pendingAgents.size && !disposed) {
+            const next = [...pendingAgents];
+            pendingAgents.clear();
+            await reconcileBatch(next);
+          }
+        } finally {
+          scanTask = null;
+        }
+      });
+    }
+    return scanTask;
   }
 
   function stopWatching(dir, record) {
@@ -664,110 +689,175 @@ export function apply(ctx, rawConfig = {}) {
     record.watcher.close();
   }
 
-  function syncWatchers(state, wanted) {
+  function releaseWatchers(state, wanted = new Map()) {
     for (const dir of state.watchedDirs) {
-      if (wanted.has(dir)) continue;
+      if (wanted.get(dir) === watchers.get(dir)?.identity) continue;
       state.watchedDirs.delete(dir);
       const record = watchers.get(dir);
       record.sessions.delete(state);
       if (!record.sessions.size) stopWatching(dir, record);
     }
-    for (const dir of wanted) {
-      if (state.watchedDirs.has(dir)) continue;
-      let record = watchers.get(dir);
-      if (!record) {
-        record = { sessions: new Set(), watcher: null, timer: null };
-        try {
-          record.watcher = fs.watch(dir, { persistent: false }, (_event, filename) => {
-            if (watchers.get(dir) !== record || disposed) return;
-            if (filename && !baseNames.has(String(filename).toLowerCase())) return;
-            clearTimeout(record.timer);
-            record.timer = setTimeout(() => reconcileBatch([...record.sessions]), options.watchDebounceMs);
-            record.timer.unref?.();
-          });
-          record.watcher.on('error', (err) => {
-            safeWarn(`magpie-project-mcp: watch error on ${dir}: ${errText(err)}`);
-            stopWatching(dir, record);
-          });
-          watchers.set(dir, record);
-        } catch (err) {
-          safeWarn(`magpie-project-mcp: cannot watch ${dir}: ${errText(err)}`);
-          continue;
-        }
+  }
+
+  function watchDirectory(state, dir, identity) {
+    let record = watchers.get(dir);
+    if (record && record.identity !== identity) {
+      // An atomic directory replacement leaves fs.watch bound to the old inode.
+      requestScan(record.sessions);
+      stopWatching(dir, record);
+      record = null;
+    }
+    if (state.watchedDirs.has(dir)) return;
+    if (!record) {
+      record = { identity, sessions: new Set(), watcher: null, timer: null };
+      try {
+        record.watcher = fs.watch(dir, { persistent: false }, (_event, filename) => {
+          if (watchers.get(dir) !== record || disposed) return;
+          if (filename && !watchNames.has(String(filename).toLowerCase())) return;
+          clearTimeout(record.timer);
+          record.timer = setTimeout(() => requestScan(record.sessions), options.watchDebounceMs);
+          record.timer.unref?.();
+        });
+        record.watcher.on('error', (err) => {
+          safeWarn(`magpie-project-mcp: watch error on ${dir}: ${errText(err)}`);
+          stopWatching(dir, record);
+        });
+        watchers.set(dir, record);
+      } catch (err) {
+        safeWarn(`magpie-project-mcp: cannot watch ${dir}: ${errText(err)}`);
+        return;
       }
-      record.sessions.add(state);
-      state.watchedDirs.add(dir);
+    }
+    record.sessions.add(state);
+    state.watchedDirs.add(dir);
+  }
+
+  function currentDirectory(session) {
+    const working = ctx.get('workingDirectory');
+    if (working?.host?.(session)) return '';
+    return (working?.get ? working.get(session) : session?.header?.cwd) ?? '';
+  }
+
+  function updateDirectory(state) {
+    const dir = currentDirectory(state.agent.session);
+    if (dir === state.startDir) return;
+    // Never leave project A's tools callable while discovering B or a remote host.
+    releaseWatchers(state);
+    for (const [name, entry] of state.servers) detachSessionEntry(state, name, entry);
+    state.invalid = new Map();
+    state.sources = new Map();
+    state.configError = false;
+    state.startDir = dir;
+  }
+
+  async function readSource(file) {
+    try {
+      const text = await fs.promises.readFile(file, 'utf8');
+      return parseConfigText(text, file);
+    } catch (err) {
+      // Parser messages can contain source lines with credentials.
+      const where = Number.isInteger(err.line) ? ` at ${err.line}:${err.column}` : '';
+      safeWarn(`magpie-project-mcp: cannot parse or read ${file}${where}`);
+      return null;
     }
   }
 
-  function discover(startDir) {
-    return findConfigFiles(startDir, options.files, options.searchParents);
+  async function discover(startDir, reads = new Map(), onDirectory) {
+    const { files, dirs } = await findConfigFiles(startDir, options.files, options.searchParents, onDirectory);
+    const sources = new Map();
+    const entries = await Promise.all(files.map(({ path }) => {
+      if (!reads.has(path)) reads.set(path, readSource(path));
+      return reads.get(path);
+    }));
+    files.forEach((file, i) => sources.set(file.rel, { ...file, entries: entries[i] }));
+    return { dirs, sources, configError: entries.includes(null) };
   }
 
-  // Only a single synchronous pass shares discovery and parse results. A later
-  // pass always sees a replacement file, even if its mtime and size are unchanged.
-  function reconcileBatch(batch) {
-    const byCwd = new Map();
-    const bySources = new Map();
+  async function reconcileBatch(batch) {
+    const byCwd = new Map(), reads = new Map(), bySources = new Map();
     for (const state of batch) {
       if (disposed || state.disposed) continue;
-      const { startDir } = state;
       try {
-        if (!byCwd.has(startDir)) {
-          const found = discover(startDir);
-          const dirs = new Set(found.map((file) => file.dir));
-          if (startDir && fs.existsSync(startDir)) dirs.add(path.resolve(startDir));
-          const key = JSON.stringify(found.map((file) => file.path));
-          if (!bySources.has(key)) bySources.set(key, readDesiredServers(found));
-          byCwd.set(startDir, { dirs, parsed: bySources.get(key) });
-        }
-        const { dirs, parsed } = byCwd.get(startDir);
-        syncWatchers(state, dirs);
-        if (parsed) reconcileOnce(state, parsed);
+        updateDirectory(state);
+        if (!byCwd.has(state.startDir)) byCwd.set(state.startDir, []);
+        byCwd.get(state.startDir).push(state);
       } catch (err) {
-        safeWarn(`magpie-project-mcp: reconcile error: ${errText(err)}`);
+        state.configError = true;
+        safeWarn(`magpie-project-mcp: cannot resolve project directory (${err.code || err.name})`);
       }
     }
+    await Promise.all([...byCwd].map(async ([startDir, sessions]) => {
+      const current = state => !disposed && !state.disposed && state.startDir === startDir;
+      let result;
+      try {
+        // Subscribe before checking children. A creation in the gap before watch()
+        // otherwise has neither a file in the snapshot nor a guaranteed event.
+        result = await discover(startDir, reads, (dir, identity) => {
+          for (const state of sessions) if (current(state)) watchDirectory(state, dir, identity);
+        });
+      } catch (err) {
+        for (const state of sessions) if (current(state)) state.configError = true;
+        safeWarn(`magpie-project-mcp: cannot scan project configuration (${err.code || err.name})`);
+        return;
+      }
+      for (const state of sessions) {
+        if (!current(state)) continue;
+        releaseWatchers(state, result.dirs);
+        state.configError = result.configError;
+        try {
+          if (result.configError) {
+            // A torn file must not clear its own mounts or block the other formats.
+            const sources = new Map(result.sources);
+            for (const [rel, item] of sources) {
+              if (!item.entries && state.sources.has(rel)) sources.set(rel, state.sources.get(rel));
+            }
+            state.sources = sources;
+            reconcileOnce(state, readDesiredServers(sources));
+          } else {
+            state.sources = result.sources;
+            const key = JSON.stringify([...result.sources.values()].map((item) => item.path));
+            if (!bySources.has(key)) bySources.set(key, readDesiredServers(result.sources));
+            reconcileOnce(state, bySources.get(key));
+          }
+        } catch (err) {
+          state.configError = true;
+          safeWarn(`magpie-project-mcp: cannot reconcile project configuration (${err.code || err.name})`);
+        }
+      }
+    }));
   }
 
-  /** Return null on torn writes so no subscriber loses its working tools. */
-  function readDesiredServers(found) {
-    const rawDesired = new Map();
-    const takenRawByName = new Map();
-    for (const item of found) {
-      let entries;
-      try {
-        entries = parseConfigText(fs.readFileSync(item.path, 'utf8'));
-      } catch (err) {
-        safeWarn(`magpie-project-mcp: skip this pass, cannot parse ${item.path}: ${errText(err)}`);
-        return null;
-      }
-      for (const { rawKey, entry } of entries) {
-        if (entry?.disabled === true || entry?.enabled === false) continue;
-        const serverName = normalizeServerName(rawKey, takenRawByName);
-        if (rawDesired.has(serverName)) continue;
-        const candidate = buildServerInput(rawKey, entry, item.dir, options, serverName);
-        if (!candidate) continue;
-        rawDesired.set(serverName, {
-          candidate,
-          meta: { rawKey, sourceFile: item.path, target: summarizeTarget(entry) },
-        });
-      }
-    }
+  function readDesiredServers(sources) {
     const desired = new Map();
     const invalid = new Map();
-    for (const [name, { candidate, meta }] of rawDesired) {
-      try {
-        if (candidate.transport === 'streamable-http') new URL(candidate.url);
-        const key = makePoolKey(meta.sourceFile, name, stableStringify(candidate));
-        desired.set(name, { resolved: candidate, key, meta });
-      } catch (err) {
-        invalid.set(name, {
-          signature: stableStringify(candidate),
-          lastAttemptAt: Date.now(),
-          error: redactSecretText(errText(err)),
-          meta,
-        });
+    const takenRawByName = new Map();
+    const seen = new Set();
+    for (const item of sources.values()) {
+      for (const { rawKey, entry } of item.entries || []) {
+        if (seen.has(rawKey)) continue;
+        seen.add(rawKey); // A disabled higher-priority entry also masks lower copies.
+        if (entry?.disabled === true || entry?.enabled === false) continue;
+        const serverName = normalizeServerName(rawKey, takenRawByName);
+        const meta = { rawKey, sourceFile: item.path, target: summarizeTarget(entry) };
+        try {
+          if (entry?.bearer_token_env_var || entry?.env_http_headers || entry?.env_vars) {
+            invalid.set(serverName, { meta, error: 'Project MCP cannot import credentials or variables from the host environment.' });
+            continue;
+          }
+          const candidate = buildServerInput(rawKey, entry, item.dir, options, serverName);
+          if (!candidate) {
+            invalid.set(serverName, { meta, error: 'Expected a command or an HTTP URL.' });
+            continue;
+          }
+          if (candidate.transport === 'streamable-http' && !['http:', 'https:'].includes(new URL(candidate.url).protocol)) {
+            throw new Error('Invalid HTTP URL');
+          }
+          const key = makePoolKey(meta.sourceFile, serverName, stableStringify(candidate));
+          desired.set(serverName, { resolved: candidate, key, meta });
+        } catch {
+          // Invalid field values and URL parser errors can contain credentials.
+          invalid.set(serverName, { meta, error: 'Invalid project MCP server configuration.' });
+        }
       }
     }
     return { desired, invalid };
@@ -855,15 +945,21 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
-  function retryFailed(scope) {
+  async function refreshPools(scope) {
     const now = Date.now();
+    const lists = [];
     for (const pool of scope) {
       if (pool.retired || pool.waking || !pool.subscribers.size) continue;
-      if (pool.status !== 'failed' && pool.status !== 'reconnecting') continue;
-      if (now - pool.lastManualRetryAt < 2000) continue;
-      pool.lastManualRetryAt = now;
-      startBackgroundConnect(pool);
+      if (pool.status === 'connected') {
+        // A router can gain tools without changing its project file or sending a notification.
+        lists.push(schedulePoolToolsRefresh(pool, pool.client));
+      } else if ((pool.status === 'failed' || pool.status === 'reconnecting') && now - pool.lastManualRetryAt >= 2000) {
+        pool.lastManualRetryAt = now;
+        startBackgroundConnect(pool);
+      }
     }
+    // Slow lists can finish in the background. Never wake an idle pool or call a business tool.
+    if (lists.length) await withTimeout(Promise.all(lists), 2000, null);
   }
 
   // Only exhausted pools use the slow recovery path. Never race a pending retry.
@@ -873,7 +969,7 @@ export function apply(ctx, rawConfig = {}) {
       const now = Date.now();
       if (now - pool.lastAutoRetryAt < Math.max(30000, options.failedRetryMs)) continue;
       pool.lastAutoRetryAt = now;
-      if (pool.meta.transport === 'streamable-http' && !(await probeHttpReachable(pool.meta.target))) continue;
+      if (pool.meta.transport === 'streamable-http' && !(await probeHttpReachable(new URL(pool.resolved.url).origin))) continue;
       if (pool.status === 'failed' && !pool.retired && !pool.waking && !pool.retryTimer && pool.lastAutoRetryAt === now) {
         startBackgroundConnect(pool);
       }
@@ -897,23 +993,9 @@ export function apply(ctx, rawConfig = {}) {
       if (pool?.status === 'reconnecting') summary.reconnectingServers++;
       if (pool?.status === 'failed' || pool?.status === 'error') summary.failedServers++;
     }
-    const base = { sessionId: state.id, preview: isPreview || undefined, summary };
+    const base = { sessionId: state.id, preview: isPreview || undefined, summary, configError: state.configError || undefined };
     // A collapsed header needs connection counts, not tool scopes or descriptions.
     if (summaryOnly) return base;
-
-    let allToolDefs = [];
-    if (!isPreview) {
-      try {
-        const toolsSvc = getToolsSvc(state);
-        if (toolsSvc) {
-          try { allToolDefs = [...toolsSvc.getAll(state.agent)]; }
-          catch { allToolDefs = [...toolsSvc.getAll()]; }
-        }
-      } catch {}
-    }
-
-    const visibleNames = new Set(allToolDefs.map((t) => t?.name).filter(Boolean));
-    const descByFullName = new Map(allToolDefs.map((t) => [t?.name, t?.description || '']));
 
     const servers = [];
     const names = new Set([...state.servers.keys(), ...state.invalid.keys()]);
@@ -923,36 +1005,20 @@ export function apply(ctx, rawConfig = {}) {
       const pool = entry?.pool || null;
       const meta = entry?.meta || invalid?.meta || { rawKey: name, sourceFile: '', target: '' };
 
-      const status = invalid ? 'failed' : (pool?.status || (isPreview ? 'sleeping' : 'connecting'));
+      const status = invalid ? 'failed' : (pool?.status || (isPreview ? 'inactive' : 'connecting'));
       const serverError = invalid ? invalid.error : (pool && pool.status === 'failed' ? (pool.error || null) : null);
-      const byRaw = new Map();
-
+      // Only this session's registrations count. The host may offer a global tool with the same name.
+      const tools = [];
       if (pool) {
         for (const [rawName, item] of pool.tools) {
-          const fullName = item.definition.name;
-          byRaw.set(rawName, {
+          tools.push({
             rawName,
-            fullName,
-            description: (descByFullName.get(fullName) || item.raw.description || '').trim(),
-            loaded: visibleNames.has(fullName) || Boolean(entry.toolDisposers?.has(rawName)),
+            fullName: item.definition.name,
+            description: (item.raw.description || '').trim(),
+            loaded: entry.toolDisposers.has(rawName),
           });
         }
       }
-      // Also include any loaded names not in pool.tools (e.g. while pool is sleeping with a stale catalog).
-      if (entry) {
-        for (const rawName of (entry.loadedToolNames || [])) {
-          const fullName = publicToolName(name, rawName);
-          if (byRaw.has(rawName)) continue;
-          byRaw.set(rawName, {
-            rawName,
-            fullName,
-            description: (descByFullName.get(fullName) || '').trim(),
-            loaded: visibleNames.has(fullName) || Boolean(entry.toolDisposers?.has(rawName)),
-          });
-        }
-      }
-
-      const tools = [...byRaw.values()];
       tools.sort((a, b) => (a.loaded === b.loaded ? a.rawName.localeCompare(b.rawName) : a.loaded ? -1 : 1));
       const loadedCount = tools.filter((t) => t.loaded).length;
 
@@ -998,31 +1064,39 @@ export function apply(ctx, rawConfig = {}) {
 
   const sessionCwdCache = new Map();
 
-  async function resolveCwdForSession(sid) {
-    const liveState = states.get(sid);
-    if (liveState?.startDir) return liveState.startDir;
-    try {
-      const ag = ctx.get('agents')?.get?.(sid);
-      if (ag?.session?.header?.cwd) return ag.session.header.cwd;
-    } catch {}
-    try {
-      const ss = ctx.get('sessions')?.get?.(sid);
-      if (ss?.header?.cwd) return ss.header.cwd;
-    } catch {}
+  async function readColdDirectory(sid) {
+    const query = ctx.get('sessionQuery');
+    const projections = ctx.get('sessionProjections');
+    if (query?.observeSession && projections?.getProjections) {
+      const view = await query.observeSession(sid, { projectionMode: 'none' });
+      try {
+        const snapshot = projections.getProjections(view.data, ['workingDirectory', 'workingDirectoryHost']);
+        if (snapshot.error) throw snapshot.error;
+        const { workingDirectory, workingDirectoryHost } = snapshot.values;
+        if (workingDirectoryHost) return '';
+        return (workingDirectory === undefined ? view.header.cwd : workingDirectory) ?? '';
+      } finally {
+        view[Symbol.dispose]();
+      }
+    }
+    return (await ctx.get('sessionPersistence')?.stat?.(sid))?.header?.cwd ?? '';
+  }
+
+  async function resolveCwdForSession(sid, refresh) {
+    const session = ctx.get('sessions')?.get?.(sid);
+    if (session) return currentDirectory(session);
     const cached = sessionCwdCache.get(sid);
-    if (cached && Date.now() - cached.at < 60000) return cached.cwd;
-    const persistence = ctx.get('sessionPersistence');
-    if (typeof persistence?.stat !== 'function') return '';
-    const snap = await withTimeoutReject(persistence.stat(sid), 4000, 'session lookup timed out');
-    const cwd = snap?.header?.cwd || '';
-    if (cwd) sessionCwdCache.set(sid, { cwd, at: Date.now() });
+    if (!refresh && cached && Date.now() - cached.at < 60000) return cached.cwd;
+    const cwd = await withTimeoutReject(readColdDirectory(sid), 4000, 'session lookup timed out');
+    if (!disposed) sessionCwdCache.set(sid, { cwd, at: Date.now() });
     return cwd;
   }
 
-  /** Build a snapshot for a session not yet attached, reusing existing project pools without subscribing. */
-  function buildPreviewState(sid, cwd) {
-    const parsed = readDesiredServers(discover(cwd));
-    if (!parsed) throw new Error('Unable to read project MCP configuration');
+  /** A cold preview never opens a connection or attaches tools. */
+  async function buildPreviewState(sid, cwd) {
+    const { sources, configError } = await discover(cwd);
+    const parsed = readDesiredServers(sources);
+    if (configError && !parsed.desired.size && !parsed.invalid.size) throw new ProjectConfigError();
     const serversMap = new Map();
     const { invalid, desired } = parsed;
     for (const [name, d] of desired) {
@@ -1030,38 +1104,28 @@ export function apply(ctx, rawConfig = {}) {
         serverName: name,
         pool: pools.get(d.key) || null,
         meta: { ...d.meta, transport: d.resolved.transport, toolLoading: d.resolved.toolLoading },
-        loadedToolNames: new Set(),
         toolDisposers: new Map(),
       });
     }
-    return { id: sid, startDir: cwd, agent: null, servers: serversMap, invalid };
+    return { id: sid, startDir: cwd, agent: null, servers: serversMap, invalid, configError };
   }
 
-  async function stateForSessionId(sid) {
-    let st = states.get(sid);
-    if (st?.disposed) st = null;
-
-    // If host already has a live Agent that our plugin hasn't tracked yet, adopt it and sync immediately.
-    if (!st) {
-      try {
-        const agent = ctx.get('agents')?.get?.(sid);
-        if (agent?.ctx) {
-          ensureAgent(agent);
-          st = states.get(sid) || null;
-        }
-      } catch (err) {
-        safeWarn(`magpie-project-mcp: adopt agent for status query failed: ${errText(err)}`);
-      }
+  async function stateForSessionId(sid, refresh) {
+    if (!states.has(sid)) {
+      const agent = ctx.get('agents')?.get?.(sid);
+      if (agent?.ctx) await ensureAgent(agent);
     }
-
-    if (st && !st.disposed) {
-      if (pendingAgents.has(st)) flushInitialScans();
-      return st;
+    const state = states.get(sid);
+    if (state) {
+      if (refresh) {
+        const dir = currentDirectory(state.agent.session);
+        // Reconcile the same working directory together, but retry only the selected pools.
+        await requestScan([...states.values()].filter(s => s === state || (dir && s.startDir === dir)));
+      } else await state.ready;
+      if (!state.disposed) return state;
     }
-
-    // A cold session can only reference pools from its own configuration.
-    const cwd = await resolveCwdForSession(sid);
-    return buildPreviewState(sid, cwd || '');
+    const cwd = await resolveCwdForSession(sid, refresh);
+    return buildPreviewState(sid, cwd);
   }
 
   function registerStatusRoute(inner) {
@@ -1090,20 +1154,23 @@ export function apply(ctx, rawConfig = {}) {
           const url = new URL(req.url || '/', 'http://127.0.0.1');
           const sid = url.searchParams.get('sessionId');
           const summaryOnly = url.searchParams.get('summary') === '1';
-          if (!sid && pendingAgents.size) flushInitialScans();
+          const refresh = url.searchParams.get('retryFailed') === '1';
+          if (!sid) {
+            if (refresh) await requestScan(states.values());
+            else if (scanTask) await scanTask;
+          }
           const selected = sid
-            ? [await withTimeoutReject(stateForSessionId(sid), 12000, 'session lookup timed out')]
+            ? [await withTimeoutReject(stateForSessionId(sid, refresh), 12000, 'session lookup timed out')]
             : [...states.values()].filter((s) => !s.disposed);
-          if (url.searchParams.get('retryFailed') === '1') {
-            const scope = sid
-              ? [...selected[0].servers.values()].map((entry) => entry.pool).filter(Boolean)
-              : pools.values();
-            retryFailed(scope);
+          if (refresh && (!sid || selected[0].agent)) {
+            const scope = sid ? [...selected[0].servers.values()].map(entry => entry.pool) : pools.values();
+            await refreshPools(scope);
           }
           const sessions = selected.map((s) => buildSnapshot(s, summaryOnly));
           res.end(JSON.stringify({ ok: true, generatedAt: Date.now(), pools: pools.size, sessions }));
         } catch (err) {
-          res.end(JSON.stringify({ ok: false, error: redactSecretText(errText(err)), sessions: [] }));
+          const code = err instanceof ProjectConfigError ? 'configError' : undefined;
+          res.end(JSON.stringify({ ok: false, code, error: redactSecretText(errText(err)), sessions: [] }));
         }
       },
     }), 'magpie-project-mcp:status-route');
@@ -1112,12 +1179,12 @@ export function apply(ctx, rawConfig = {}) {
   function ensureAgent(agent) {
     if (disposed || !agent || !agent.ctx) return;
     const id = String(agent.id);
-    if (states.has(id)) return;
-    const startDir = agent.session?.header?.cwd || '';
+    if (states.has(id)) return states.get(id).ready;
     const state = {
       id,
       agent,
-      startDir,
+      startDir: '',
+      sources: new Map(),
       servers: new Map(),
       invalid: new Map(),
       watchedDirs: new Set(),
@@ -1125,18 +1192,16 @@ export function apply(ctx, rawConfig = {}) {
     };
     states.set(id, state);
 
-    try {
-      agent.ctx.effect(() => () => cleanupAgent(state), 'magpie-project-mcp:session');
-    } catch {}
-
-    scheduleInitialScan(state);
+    agent.ctx.effect(() => () => cleanupAgent(state), 'magpie-project-mcp:session');
+    state.ready = requestScan([state]);
+    return state.ready;
   }
 
   function cleanupAgent(state) {
     if (state.disposed) return;
     state.disposed = true;
     pendingAgents.delete(state);
-    syncWatchers(state, new Set());
+    releaseWatchers(state);
     for (const [name, entry] of [...state.servers]) detachSessionEntry(state, name, entry);
     state.servers.clear();
     state.invalid = new Map();
@@ -1147,7 +1212,7 @@ export function apply(ctx, rawConfig = {}) {
     if (disposed) return;
     disposed = true;
     clearInterval(rescanTimer);
-    clearTimeout(initTimer);
+    pendingAgents.clear();
     for (const state of [...states.values()]) cleanupAgent(state);
     states.clear();
     for (const pool of [...pools.values()]) {
@@ -1163,7 +1228,7 @@ export function apply(ctx, rawConfig = {}) {
     if (disposed) return;
     const now = Date.now();
     for (const [k, v] of sessionCwdCache) if (now - v.at > 120000) sessionCwdCache.delete(k);
-    reconcileBatch(states.values());
+    requestScan(states.values());
     sweepIdlePools().catch((err) => safeWarn(`magpie-project-mcp: idle sweep error: ${errText(err)}`));
     recoverFailedPools().catch((err) => safeWarn(`magpie-project-mcp: recovery failed: ${errText(err)}`));
   }, options.rescanIntervalMs);
@@ -1175,6 +1240,14 @@ export function apply(ctx, rawConfig = {}) {
 
   ctx.inject(['agents'], (inner) => {
     ctx.on('agent/created', ({ agent }) => ensureAgent(agent));
+    ctx.on('session/event', (session, event) => {
+      if (event.type !== 'workspace-root/change') return;
+      sessionCwdCache.delete(session.id);
+      const state = states.get(session.id);
+      if (!state || state.disposed) return;
+      updateDirectory(state);
+      state.ready = requestScan([state]);
+    });
     ctx.on('agent/disposed', ({ agent }) => {
       const state = states.get(String(agent.id));
       if (state) cleanupAgent(state);

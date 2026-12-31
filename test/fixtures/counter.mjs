@@ -18,8 +18,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       reply({ error: { code: -32603, message: 'temporarily offline' } });
       continue;
     }
+    if (mode === 'changing') fs.appendFileSync('lists', 'x');
+    const changed = mode === 'changing' && fs.statSync('lists').size > 1;
     reply({ result: { tools: [
-      { name: 'increment', description: 'Increment local counter', inputSchema: { type: 'object', properties: {} } },
+      { name: changed ? 'replacement' : 'increment', description: changed ? 'Updated tool' : 'Increment local counter', inputSchema: { type: 'object', properties: {} } },
     ] } });
   } else if (method === 'tools/call') {
     fs.appendFileSync('count', 'x');

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Magpie 项目 MCP 按需桥接",
-    "description": "同一项目多会话共享底层 MCP 连接与子进程，各会话通过 load_tools 独立按需加载工具；全项目闲置 10 分钟自动释放连接与子进程，调用时自动唤醒；Windows 下兼容 wechatide、npx 等命令；内置可视化面板查看连接、休眠状态、工具与描述。"
+    "description": "自动读取项目的 .mcp.json、Agents JSON 和 Codex TOML，配置变化时更新已有会话。同项目共享连接，各会话独立按需加载工具；闲置 10 分钟释放连接，调用时唤醒。可在面板查看状态、刷新服务与工具目录。"
   }
 }

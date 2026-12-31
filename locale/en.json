@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Magpie project MCP bridge",
-    "description": "Shares one MCP connection and subprocess per project across sessions while keeping load_tools loading independent per session; auto-releases idle pools after 10 minutes and wakes on demand; wraps Windows script commands such as wechatide; ships a visual status panel."
+    "description": "Tracks .mcp.json, Agents JSON and Codex TOML across open sessions. Share project connections, load tools per session, release idle connections after 10 minutes and wake on use. View status and refresh tools in the panel."
   }
 }

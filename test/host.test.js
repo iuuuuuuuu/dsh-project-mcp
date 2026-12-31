@@ -15,6 +15,25 @@ function writeConfig(dir, entry) {
   fs.writeFileSync(config(dir), JSON.stringify({ mcpServers: { example: entry } }));
 }
 
+function writeAgents(dir, entry = counter()) {
+  const file = path.join(dir, '.agents', 'mcp_config.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ mcpServers: { example: entry } }));
+  return file;
+}
+
+function writeCodex(dir) {
+  const file = path.join(dir, '.codex', 'config.toml');
+  const { command, args } = counter();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, [
+    '[mcp_servers.example]',
+    `command = ${JSON.stringify(command)}`,
+    `args = ${JSON.stringify(args)}`,
+  ].join('\n'));
+  return file;
+}
+
 async function until(check, label, timeout = 8000) {
   const end = Date.now() + timeout;
   do {
@@ -47,7 +66,7 @@ function session(id, cwd, effect, onScan = () => {}) {
 
 // Only the DSH session/event boundary is supplied here. The package, filesystem,
 // transport, child process, tool definitions and registered status handler are real.
-function mount(t, dirs, options = {}) {
+function mount(t, dirs, options = {}, extraServices = {}) {
   const cleanups = [], events = {}, warnings = [];
   let route, scans = 0;
   const effect = (fn) => cleanups.push(fn());
@@ -56,6 +75,7 @@ function mount(t, dirs, options = {}) {
     agents: { list: () => agents },
     webServer: { register(def) { route = def; return () => { route = null; }; } },
     sessionPersistence: { stat: async () => ({ header: { cwd: dirs[0] } }) },
+    ...extraServices,
   };
   const released = new Set();
   const ctx = {
@@ -83,14 +103,261 @@ function mount(t, dirs, options = {}) {
   }, `${id}: ${state}`);
   t.after(() => { for (const cleanup of cleanups.reverse()) cleanup(); });
   const join = (id, cwd) => events['agent/created']({ agent: session(id, cwd, effect) });
-  return { status, server, wait, dispose, agents, warnings, scans: () => scans, released, join, services };
+  return { status, server, wait, dispose, agents, warnings, scans: () => scans, released, join, services, events };
 }
+
+test('first scan observes a hidden directory created as the project watcher opens', async (t) => {
+  const dir = project(t);
+  const watch = fs.watch;
+  let source;
+  t.mock.method(fs, 'watch', (root, ...args) => {
+    // Real write before fs.watch starts: the platform owes us no event.
+    if (root === dir && !source) source = writeAgents(dir);
+    return watch(root, ...args);
+  });
+  const app = mount(t, [dir, dir], { rescanIntervalMs: 60000, watchDebounceMs: 60000 });
+  const initial = await app.status();
+  assert.ok(source);
+  assert.deepEqual(initial.sessions.map(s => s.sourceFiles), [[source], [source]]);
+  assert.equal((await app.wait('connected')).sharedSubscribers, 2);
+  assert.equal(fs.statSync(path.join(dir, 'starts')).size, 1);
+});
+
+test('live project: root and nested sessions follow creation, rewrite and recreation of Agents config', async (t) => {
+  const dir = project(t), child = path.join(dir, 'sub');
+  fs.mkdirSync(child);
+  const app = mount(t, [dir, child], { rescanIntervalMs: 60000, defaultToolLoading: 'eager' });
+  assert.deepEqual((await app.status()).sessions.map(s => s.sourceFiles), [[], []]);
+
+  const source = writeAgents(dir);
+  const ready = () => app.agents.every(a => a.definitions.has('mcp__example__increment'));
+  await until(ready, 'Agents tools in both existing sessions');
+  assert.equal((await app.server(1)).sourceFile, source);
+  assert.equal((await app.server()).sharedSubscribers, 2);
+  assert.equal(fs.statSync(path.join(dir, 'starts')).size, 1);
+
+  writeAgents(dir, counter('sub'));
+  await until(() => fs.existsSync(path.join(child, 'starts')), 'rewritten project-relative cwd');
+  await until(ready, 'tools after changing cwd');
+  await app.agents[1].definitions.get('mcp__example__increment').execute({}, {});
+  assert.equal(fs.statSync(path.join(child, 'count')).size, 1);
+  assert.equal(fs.statSync(path.join(child, 'starts')).size, 1);
+
+  fs.rmSync(path.dirname(source), { recursive: true });
+  await until(() => app.agents.every(a => a.definitions.size === 0), 'unregistered tools');
+  assert.equal((await app.status()).pools, 0);
+  writeAgents(dir);
+  await until(ready, 'tools after recreating .agents');
+  assert.equal((await app.server(1)).sharedSubscribers, 2);
+  assert.equal(fs.statSync(path.join(dir, 'starts')).size, 2);
+});
+
+test('live project: duplicate definitions fall back from .mcp.json to Agents then Codex once per source', async (t) => {
+  const dir = project(t);
+  writeConfig(dir, counter(dir));
+  const sources = [config(dir), writeAgents(dir), writeCodex(dir)];
+  const app = mount(t, [dir], { rescanIntervalMs: 60000 });
+  for (const [i, source] of sources.entries()) {
+    if (i) fs.rmSync(sources[i - 1]);
+    await until(async () => {
+      const server = await app.server();
+      return server?.sourceFile === source && server.status === 'connected';
+    }, `connection from ${source}`);
+    const state = await app.status();
+    assert.equal(state.pools, 1);
+    assert.equal(state.sessions[0].summary.totalServers, 1);
+    assert.equal(fs.statSync(path.join(dir, 'starts')).size, i + 1);
+  }
+});
+
+test('live project: explicit files watch only Codex even when the directory is created later', async (t) => {
+  const dir = project(t);
+  writeConfig(dir, counter(dir));
+  writeAgents(dir);
+  const app = mount(t, [dir], { files: ['.codex/config.toml'], rescanIntervalMs: 60000 });
+  assert.equal(await app.server(), undefined);
+  const source = writeCodex(dir);
+  assert.equal((await app.wait('connected')).sourceFile, source);
+  assert.equal(fs.statSync(path.join(dir, 'starts')).size, 1);
+});
+
+test('live project: manual refresh discovers newly written config before debounce in just the selected project', async (t) => {
+  const a = project(t), b = project(t);
+  const app = mount(t, [a, b], { watchDebounceMs: 60000, rescanIntervalMs: 60000 });
+  assert.deepEqual((await app.status()).sessions.map(s => s.sourceFiles), [[], []]);
+  for (const dir of [a, b]) writeConfig(dir, counter(dir));
+  const refresh = await app.status('?sessionId=0&retryFailed=1');
+  assert.deepEqual(refresh.sessions.map(s => s.sourceFiles), [[config(a)]]);
+  assert.equal(refresh.pools, 1);
+  await app.wait('connected');
+  assert.equal(await app.server(1), undefined);
+  assert.equal(fs.existsSync(path.join(b, 'starts')), false);
+});
+
+test('live project: manual refresh switches only the moved session to its current working directory', async (t) => {
+  const a = project(t), b = project(t);
+  for (const dir of [a, b]) writeConfig(dir, counter(dir));
+  const moved = new Map();
+  const app = mount(t, [a, a], { rescanIntervalMs: 60000, defaultToolLoading: 'eager' }, {
+    workingDirectory: { get: session => moved.get(session) ?? session.header.cwd },
+  });
+  assert.equal((await app.wait('connected')).sharedSubscribers, 2);
+  moved.set(app.agents[0].session, b);
+  const [updated] = (await app.status('?sessionId=0&retryFailed=1')).sessions;
+  assert.equal(updated.cwd, b);
+  assert.deepEqual(updated.sourceFiles, [config(b)]);
+  assert.equal((await app.wait('connected')).sharedSubscribers, 1);
+  assert.equal((await app.server(1)).sourceFile, config(a));
+  assert.equal((await app.server(1)).sharedSubscribers, 1);
+  await app.agents[0].definitions.get('mcp__example__increment').execute({}, {});
+  assert.equal(fs.statSync(path.join(b, 'count')).size, 1);
+  assert.equal(fs.existsSync(path.join(a, 'count')), false);
+});
+
+test('live project: a broken source keeps its own tools while the other file changes', async (t) => {
+  const dir = project(t);
+  const json = writeAgents(dir);
+  const toml = writeCodex(dir);
+  const app = mount(t, [dir], { watchDebounceMs: 60000, rescanIntervalMs: 60000 });
+  const refresh = async () => (await app.status('?sessionId=0&retryFailed=1')).sessions[0];
+  await app.wait('connected');
+  fs.writeFileSync(json, '{"mcpServers":{"private-marker');
+  fs.appendFileSync(toml, '\n[mcp_servers.another]\nurl = "http://[invalid"');
+  const partial = await refresh();
+  assert.equal(partial.configError, true);
+  assert.equal(partial.summary.connectedServers, 1);
+  assert.equal(partial.summary.failedServers, 1);
+  assert.deepEqual(partial.sourceFiles.sort(), [json, toml]);
+  assert.doesNotMatch(JSON.stringify([partial, app.warnings]), /private-marker/);
+  writeAgents(dir, { disabled: true });
+  const disabled = await refresh();
+  assert.equal(disabled.configError, undefined);
+  assert.deepEqual(disabled.servers.map(s => s.rawKey), ['another']);
+  assert.equal(fs.statSync(path.join(dir, 'starts')).size, 1);
+});
+
+test('live project: clear or remote workspace changes never mount the old local project', async (t) => {
+  const dir = project(t);
+  writeConfig(dir, counter(dir));
+  let cwd = dir, host;
+  const app = mount(t, [dir], {}, { workingDirectory: { get: () => cwd, host: () => host } });
+  await app.wait('connected');
+  const move = async () => {
+    app.events['session/event']({ id: '0' }, { type: 'workspace-root/change' });
+    assert.equal(app.agents[0].definitions.size, 0);
+    const status = await app.status('?sessionId=0');
+    assert.equal(status.sessions[0].cwd, '');
+    assert.equal(status.pools, 0);
+  };
+  host = { id: 'remote', cwd: dir };
+  await move();
+  host = undefined;
+  cwd = null;
+  await move();
+  assert.equal(fs.statSync(path.join(dir, 'starts')).size, 1);
+});
+
+test('cold projection follows the current location, releases each read and never connects', async (t) => {
+  const original = project(t), current = project(t);
+  writeConfig(original, counter(original));
+  const file = writeCodex(current);
+  let released = 0, values = { workingDirectory: current, workingDirectoryHost: null };
+  const data = {};
+  const app = mount(t, [], {}, {
+    sessionQuery: { async observeSession(id, options) {
+      assert.equal(id, 'cold');
+      assert.equal(options.projectionMode, 'none');
+      return { header: { cwd: original }, data, [Symbol.dispose]() { released++; } };
+    } },
+    sessionProjections: { getProjections(view, keys) {
+      assert.equal(view, data);
+      assert.deepEqual(keys, ['workingDirectory', 'workingDirectoryHost']);
+      return { values };
+    } },
+  });
+  const preview = async (query = '') => (await app.status('?sessionId=cold' + query)).sessions[0];
+  const summary = await preview();
+  assert.equal(summary.preview, true);
+  assert.deepEqual(summary.sourceFiles, [file]);
+  assert.equal(summary.servers[0].status, 'inactive');
+  assert.equal((await preview()).cwd, current);
+  assert.equal(released, 1);
+  values.workingDirectoryHost = { id: 'remote', cwd: current };
+  assert.equal((await preview('&retryFailed=1')).cwd, '');
+  assert.deepEqual((await preview()).servers, []);
+  values = { workingDirectory: null, workingDirectoryHost: null };
+  assert.equal((await preview('&retryFailed=1')).cwd, '');
+  assert.equal(released, 3);
+  for (const dir of [original, current]) assert.equal(fs.existsSync(path.join(dir, 'starts')), false);
+});
+
+test('only registrations owned by this project count as loaded, not same-named host tools', async (t) => {
+  const dir = project(t);
+  writeConfig(dir, counter(dir));
+  const app = mount(t, [dir]);
+  const name = 'mcp__example__increment';
+  app.agents[0].definitions.set(name, { name, description: 'outside this project' });
+  const server = await app.wait('connected');
+  assert.equal(server.loadedToolCount, 0);
+  assert.equal(server.tools[0].description, 'Increment local counter');
+  assert.equal(app.scans(), 0);
+});
+
+test('manual refresh re-lists a connected router once without replaying a tool or reconnecting', async (t) => {
+  const dir = project(t);
+  writeConfig(dir, counter(dir, 'changing'));
+  const app = mount(t, [dir, dir]);
+  const loader = () => app.agents[0].definitions.get('mcp__example__load_tools');
+  await app.wait('connected');
+  assert.match(loader().guidance.text(), /increment/);
+  await loader().execute({ tools: ['increment'] }, {});
+  const before = await app.status();
+  assert.equal(before.sessions[0].summary.loadedTools, 1);
+  const next = await app.status('?retryFailed=1');
+  for (const session of next.sessions) {
+    assert.deepEqual(session.servers[0].tools.map(t => t.rawName), ['replacement']);
+    assert.equal(session.summary.loadedTools, 0);
+  }
+  assert.equal(app.agents[0].definitions.has('mcp__example__increment'), false);
+  assert.match(loader().guidance.text(), /replacement/);
+  assert.doesNotMatch(loader().guidance.text(), /increment/);
+  assert.equal(fs.statSync(path.join(dir, 'lists')).size, 2);
+  assert.equal(fs.statSync(path.join(dir, 'starts')).size, 1);
+  assert.equal(fs.existsSync(path.join(dir, 'count')), false);
+});
+
+test('Codex tool filters apply at registration and disabled tools win', async (t) => {
+  const dir = project(t);
+  const file = writeCodex(dir);
+  fs.appendFileSync(file, '\nenabled_tools = ["increment"]\ndisabled_tools = ["increment"]');
+  const app = mount(t, [dir], { defaultToolLoading: 'eager' });
+  assert.equal((await app.wait('connected')).toolCount, 0);
+  assert.equal(app.agents[0].definitions.size, 0);
+  writeCodex(dir);
+  fs.appendFileSync(file, '\nenabled_tools = ["other"]');
+  await app.status('?sessionId=0&retryFailed=1');
+  assert.equal((await app.wait('connected')).toolCount, 0);
+  assert.equal(app.agents[0].definitions.size, 0);
+});
+
+test('a Codex entry that needs host credentials fails locally without masking its valid sibling', async (t) => {
+  const dir = project(t);
+  const file = writeCodex(dir);
+  fs.appendFileSync(file, '\n[mcp_servers.other]\nurl = "http://127.0.0.1:1/mcp/private-marker"\nbearer_token_env_var = "DO_NOT_READ"');
+  const app = mount(t, [dir]);
+  const result = await app.status();
+  assert.equal(result.pools, 1);
+  assert.equal(result.sessions[0].summary.failedServers, 1);
+  assert.match(result.sessions[0].servers[1].error, /environment/);
+  assert.doesNotMatch(JSON.stringify(result), /private-marker|DO_NOT_READ/);
+  assert.equal((await app.wait('connected')).toolCount, 1);
+});
 
 test('32 sessions share file reads and one directory watcher, including a rewrite', async (t) => {
   const dir = project(t);
   writeConfig(dir, { url: 'http://[invalid' });
   const watch = t.mock.method(fs, 'watch');
-  const read = t.mock.method(fs, 'readFileSync');
+  const read = t.mock.method(fs.promises, 'readFile');
   const app = mount(t, Array(32).fill(dir));
   const reads = () => read.mock.calls.filter(({ arguments: [name] }) => name === config(dir)).length;
   await until(async () => (await app.status()).sessions.every(s => s.summary.failedServers === 1), 'batch');
@@ -188,9 +455,14 @@ test('bad cold-session reads signal failure instead of replacing status with an 
   const app = mount(t, [dir]);
   assert.equal((await app.status('?sessionId=cold')).ok, true);
   fs.writeFileSync(config(dir), '{');
-  assert.equal((await app.status('?sessionId=cold')).ok, false);
+  const bad = await app.status('?sessionId=cold');
+  assert.equal(bad.ok, false);
+  assert.equal(bad.code, 'configError');
+  assert.equal(bad.error, 'Unable to read project MCP configuration');
   app.services.sessionPersistence.stat = async () => { throw new Error('offline'); };
-  assert.equal((await app.status('?sessionId=other')).ok, false);
+  const offline = await app.status('?sessionId=other');
+  assert.equal(offline.ok, false);
+  assert.equal(offline.code, undefined);
 });
 
 test('expired HTTP session reconnects without replaying the rejected call', async (t) => {

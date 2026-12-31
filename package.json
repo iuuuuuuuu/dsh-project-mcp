@@ -8,7 +8,7 @@
     "type": "git",
     "url": "git+https://github.com/iuuuuuuuu/dsh-project-mcp.git"
   },
-  "description": "Project .mcp.json bridge with per-project shared MCP connections, per-session on-demand tool loading, idle release and a visual status panel",
+  "description": "Discover project MCP servers in .mcp.json, Agents JSON and Codex TOML; share connections across sessions and load tools on demand",
   "type": "module",
   "main": "./index.js",
   "exports": {
@@ -25,7 +25,8 @@
     "cordis.patch.yml",
     "icon.svg",
     "README.md",
-    "locale"
+    "locale",
+    "vendor/smol-toml/"
   ],
   "dsh": {
     "bundle": {

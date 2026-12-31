@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { createHash } from 'node:crypto';
+import { parse as parseToml } from './vendor/smol-toml/index.cjs';
 
 export const DEFAULT_OPTIONS = Object.freeze({
-  files: ['.mcp.json'],
+  files: Object.freeze(['.mcp.json', '.agents/mcp_config.json', '.codex/config.toml']),
   searchParents: true,
   defaultToolLoading: 'on-demand',
   eagerServers: [],
@@ -20,10 +22,8 @@ export const DEFAULT_OPTIONS = Object.freeze({
 /** Merge user row config with defaults and sanitize types. */
 export function resolveOptions(raw = {}) {
   const cfg = { ...DEFAULT_OPTIONS, ...(raw && typeof raw === 'object' ? raw : {}) };
-  cfg.files = Array.isArray(cfg.files) && cfg.files.length > 0
-    ? cfg.files.filter((f) => typeof f === 'string' && f.trim()).map((f) => f.trim())
-    : ['.mcp.json'];
-  if (cfg.files.length === 0) cfg.files = ['.mcp.json'];
+  const files = Array.isArray(cfg.files) ? cfg.files.filter((f) => typeof f === 'string' && f.trim()) : [];
+  cfg.files = files.length ? [...new Set(files.map((f) => f.trim()))] : [...DEFAULT_OPTIONS.files];
   cfg.searchParents = cfg.searchParents !== false;
   cfg.defaultToolLoading = cfg.defaultToolLoading === 'eager' ? 'eager' : 'on-demand';
   cfg.eagerServers = Array.isArray(cfg.eagerServers) ? cfg.eagerServers.filter((s) => typeof s === 'string') : [];
@@ -50,21 +50,27 @@ export function stableStringify(value) {
 /** Mask tokens, bearer credentials, and secret flags from strings shown in UI or logs. */
 export function redactSecretText(text) {
   return String(text ?? '')
+    .replace(/(https?:\/\/)[^\s/]+@/gi, '$1')
+    .replace(/(\/mcp\/)[^\s"'<>]+/gi, '$1…')
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1***')
     .replace(/((?:--)?[A-Za-z_-]*(?:token|secret|password|api[_-]?key|pat)\b[A-Za-z_-]*=)([^\s&"']+)/gi, '$1***')
     .replace(/\b(?:pat_|ghp_|gho_|sk-)[A-Za-z0-9_-]{8,}/g, '***');
 }
 
 /**
- * Human-readable, secret-free target summary for a raw .mcp.json entry.
+ * Human-readable, secret-free target summary for a project MCP entry.
  * HTTP URLs drop query/hash; stdio args mask secret flag values.
  */
 export function summarizeTarget(entry, maxLength = 180) {
   if (!entry || typeof entry !== 'object') return '';
   const rawUrl = entry.url || entry.serverUrl || entry.httpUrl;
   if (typeof rawUrl === 'string' && rawUrl.trim() && entry.type !== 'stdio') {
-    const base = rawUrl.trim().split(/[?#]/)[0];
-    return redactSecretText(base.length > maxLength ? base.slice(0, maxLength - 1) + '…' : base);
+    // Magpie can put a capability in the router path. Show the origin, not credentials.
+    try {
+      const url = new URL(rawUrl.trim());
+      const pathname = url.pathname.startsWith('/mcp/') ? '/mcp/…' : url.pathname;
+      return redactSecretText((url.origin + pathname).slice(0, maxLength));
+    } catch { return '(invalid URL)'; }
   }
   if (typeof entry.command !== 'string') return '';
   const parts = [entry.command.trim()];
@@ -146,9 +152,9 @@ function toStringRecord(obj) {
  * { servers: {...} }, or a bare map of { name: entry }.
  */
 export function extractServerTable(doc) {
-  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return {};
-  if (doc.mcpServers && typeof doc.mcpServers === 'object' && !Array.isArray(doc.mcpServers)) return doc.mcpServers;
-  if (doc.servers && typeof doc.servers === 'object' && !Array.isArray(doc.servers)) return doc.servers;
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new Error('Invalid MCP configuration');
+  if (Object.hasOwn(doc, 'mcpServers')) return doc.mcpServers;
+  if (Object.hasOwn(doc, 'servers')) return doc.servers;
   const out = {};
   for (const [k, v] of Object.entries(doc)) {
     if (v && typeof v === 'object' && !Array.isArray(v) && (v.command || v.url || v.serverUrl || v.httpUrl || v.type)) {
@@ -159,7 +165,7 @@ export function extractServerTable(doc) {
 }
 
 /**
- * Build candidate config for one entry (before McpClientHost.validate).
+ * Map JSON and Codex options to the shared connection settings.
  * Returns null when the entry is disabled or unrecognized.
  */
 export function buildServerInput(rawKey, entry, configDir, options, serverName) {
@@ -174,19 +180,23 @@ export function buildServerInput(rawKey, entry, configDir, options, serverName) 
     ? 'eager'
     : options.defaultToolLoading;
 
+  const common = { serverName, toolLoading: loading, failOnStartupError: false };
+  const timeout = entry.tool_timeout_sec * 1000;
+  if (options.toolCallTimeoutMs) common.toolCallTimeoutMs = options.toolCallTimeoutMs;
+  else if (Number.isFinite(timeout) && timeout > 0) common.toolCallTimeoutMs = Math.min(2147483647, Math.ceil(timeout));
+  const startup = entry.startup_timeout_sec * 1000;
+  if (Number.isFinite(startup) && startup > 0) common.startupTimeoutMs = Math.min(2147478647, Math.ceil(startup));
+  if (options.catalogDescriptionMaxLength) common.catalogDescriptionMaxLength = options.catalogDescriptionMaxLength;
+  if (Array.isArray(entry.enabled_tools)) common.enabledTools = entry.enabled_tools;
+  const disabled = entry.disabled_tools ?? entry.disabledTools;
+  if (Array.isArray(disabled)) common.disabledTools = disabled;
+
   if (isHttp) {
     if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
-    const input = {
-      serverName,
-      transport: 'streamable-http',
-      url: rawUrl.trim(),
-      headers: toStringRecord(entry.headers),
-      toolLoading: loading,
-      failOnStartupError: false,
+    return {
+      ...common, transport: 'streamable-http', url: rawUrl.trim(),
+      headers: toStringRecord(entry.http_headers ?? entry.headers),
     };
-    if (options.catalogDescriptionMaxLength) input.catalogDescriptionMaxLength = options.catalogDescriptionMaxLength;
-    if (options.toolCallTimeoutMs) input.toolCallTimeoutMs = options.toolCallTimeoutMs;
-    return input;
   }
 
   if (typeof entry.command !== 'string' || !entry.command.trim()) return null;
@@ -196,69 +206,72 @@ export function buildServerInput(rawKey, entry, configDir, options, serverName) 
   if (typeof entry.cwd === 'string' && entry.cwd.trim()) {
     cwd = path.isAbsolute(entry.cwd.trim()) ? entry.cwd.trim() : path.resolve(configDir, entry.cwd.trim());
   }
-  const input = {
-    serverName,
-    transport: 'stdio',
-    command: wrapped.command,
-    args: wrapped.args,
-    env: toStringRecord(entry.env),
-    cwd,
-    toolLoading: loading,
-    failOnStartupError: false,
+  return {
+    ...common, transport: 'stdio', command: wrapped.command, args: wrapped.args,
+    env: toStringRecord(entry.env), cwd,
   };
-  if (options.catalogDescriptionMaxLength) input.catalogDescriptionMaxLength = options.catalogDescriptionMaxLength;
-  if (options.toolCallTimeoutMs) input.toolCallTimeoutMs = options.toolCallTimeoutMs;
-  return input;
 }
 
-/**
- * Find nearest matching config files for each name in fileNames (ordered by
- * priority of fileNames). Walks upward only when searchParents is true, stopping
- * at the nearest git root (a directory containing .git) or filesystem root.
- */
-export function findConfigFiles(startDir, fileNames, searchParents = true, exists = fs.existsSync, stat = fs.statSync) {
-  if (typeof startDir !== 'string' || !startDir.trim()) return [];
-  const resolvedStart = path.resolve(startDir);
-  if (!exists(resolvedStart)) return [];
-  try { if (!stat(resolvedStart).isDirectory()) return []; } catch { return []; }
+async function statIfPresent(file) {
+  try { return await fs.promises.stat(file); }
+  catch (err) {
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return null;
+    throw err;
+  }
+}
 
-  let stopDir = resolvedStart;
+// Watch each possible parent, including the parent of a not-yet-created hidden directory.
+export async function findConfigFiles(startDir, fileNames, searchParents = true, onDirectory) {
+  const dirs = new Map();
+  if (!startDir) return { files: [], dirs };
+  const start = path.resolve(startDir);
+  // Without a Git boundary, never pick up configurations from unrelated ancestors.
+  const roots = [start];
   if (searchParents) {
-    let cur = resolvedStart;
-    for (;;) {
-      if (exists(path.join(cur, '.git'))) { stopDir = cur; break; }
-      const parent = path.dirname(cur);
-      if (parent === cur) break;
-      cur = parent;
+    let root = start;
+    while (!await statIfPresent(path.join(root, '.git'))) {
+      const parent = path.dirname(root);
+      if (root === parent) { roots.length = 1; break; }
+      roots.push(parent);
+      root = parent;
     }
   }
-
-  const results = [];
-  for (const rel of fileNames) {
-    let cur = resolvedStart;
-    for (;;) {
-      const candidate = path.resolve(cur, rel);
-      if (exists(candidate)) {
-        try { if (stat(candidate).isFile()) { results.push({ rel, path: candidate, dir: path.dirname(candidate) }); break; } } catch {}
+  const checked = new Map();
+  function directory(dir) {
+    if (!checked.has(dir)) checked.set(dir, statIfPresent(dir).then((info) => {
+      if (!info?.isDirectory()) return false;
+      const identity = `${info.dev}:${info.ino}`;
+      dirs.set(dir, identity);
+      onDirectory?.(dir, identity);
+      return true;
+    }));
+    return checked.get(dir);
+  }
+  if (!await directory(start)) return { files: [], dirs };
+  const files = await Promise.all(fileNames.map(async (rel) => {
+    const normalized = path.normalize(rel).split(path.sep).join('/');
+    const nested = normalized === '.agents/mcp_config.json' || normalized === '.codex/config.toml';
+    for (const root of roots) {
+      if (nested && root === os.homedir()) continue; // User-wide settings are not project settings.
+      const file = path.resolve(root, rel);
+      const dir = path.dirname(file);
+      if (!await directory(root)) continue;
+      if (dir !== root && !await directory(dir)) continue;
+      if ((await statIfPresent(file))?.isFile()) {
+        return { rel, path: file, dir: nested ? root : dir };
       }
-      if (!searchParents || cur === stopDir) break;
-      const parent = path.dirname(cur);
-      if (parent === cur) break;
-      const relToStop = path.relative(stopDir, parent);
-      if (relToStop.startsWith('..') || path.isAbsolute(relToStop)) break;
-      cur = parent;
     }
-  }
-  return results;
+  }));
+  return { files: files.filter(Boolean), dirs };
 }
 
-/**
- * Parse one config file text into raw { rawKey, entry } pairs. Throws on invalid
- * JSON so the caller keeps existing mounts instead of wiping on a torn write.
- */
-export function parseConfigText(text) {
-  const doc = JSON.parse(text);
-  const table = extractServerTable(doc);
+// Only Codex's MCP table is executable; unrelated sections can also contain commands or URLs.
+export function parseConfigText(text, file = '') {
+  const toml = path.extname(file).toLowerCase() === '.toml';
+  const clean = text.replace(/^\uFEFF/, '');
+  const doc = toml ? parseToml(clean) : JSON.parse(clean);
+  const table = toml ? doc.mcp_servers ?? {} : extractServerTable(doc);
+  if (!table || typeof table !== 'object' || Array.isArray(table)) throw new Error('Invalid MCP server table');
   return Object.entries(table).map(([rawKey, entry]) => ({ rawKey, entry }));
 }
 

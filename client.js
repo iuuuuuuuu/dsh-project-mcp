@@ -14,6 +14,8 @@ window.__ModuleLoader__.load({
       'scope.current': '当前会话',
       'scope.all': '全部会话',
       'refresh': '刷新',
+      'refreshing': '刷新中…',
+      'preview': '会话未启动。以下仅预览项目配置和共享连接，服务尚未挂载到此会话。',
       'close': '关闭',
       'summary.servers': '服务',
       'summary.connected': '已连接',
@@ -23,8 +25,9 @@ window.__ModuleLoader__.load({
       'filter.all': '全部',
       'filter.connected': '已连接',
       'filter.abnormal': '异常/重连中',
-      'empty.session': '当前会话未挂载项目 MCP 服务（工作目录下未找到 .mcp.json，或服务未启用）。',
+      'empty.session': '当前会话未挂载项目 MCP 服务。请检查服务是否已启用，默认配置文件为 .mcp.json、.agents/mcp_config.json 和 .codex/config.toml。',
       'empty.filter': '没有匹配的服务或工具。',
+      'configError': '项目 MCP 配置有误，列表可能保留上次成功加载的服务。请修正配置后刷新。',
       'loading': '正在读取 MCP 状态…',
       'loadTimeout': '读取 MCP 状态超时，请刷新重试。',
       'loadUnavailable': '暂时无法读取 MCP 状态，请稍后重试。',
@@ -36,6 +39,8 @@ window.__ModuleLoader__.load({
       'status.reconnecting': '重连中',
       'status.failed': '连接失败',
       'status.error': '异常',
+      'status.inactive': '未启动',
+      'hint.inactive': '当前仅预览项目配置，服务尚未启动。',
       'status.sleeping': '闲置休眠',
       'hint.sleeping': '项目内共享池已闲置自动释放（连接/子进程），直接调用已加载工具或 load_tools 会自动唤醒',
       'loadingMode.on-demand': '按需加载',
@@ -63,6 +68,8 @@ window.__ModuleLoader__.load({
       'scope.current': 'Current session',
       'scope.all': 'All sessions',
       'refresh': 'Refresh',
+      'refreshing': 'Refreshing…',
+      'preview': 'Session not started. Previewing project settings and shared connections only. No servers are mounted here.',
       'close': 'Close',
       'summary.servers': 'Servers',
       'summary.connected': 'Connected',
@@ -72,8 +79,9 @@ window.__ModuleLoader__.load({
       'filter.all': 'All',
       'filter.connected': 'Connected',
       'filter.abnormal': 'Issues / reconnecting',
-      'empty.session': 'No project MCP servers mounted for this session (no .mcp.json found or none enabled).',
+      'empty.session': 'No project MCP servers are mounted for this session. Check that servers are enabled. The default configuration files are .mcp.json, .agents/mcp_config.json and .codex/config.toml.',
       'empty.filter': 'No matching servers or tools.',
+      'configError': 'Invalid project MCP configuration. The list may include previously loaded servers. Fix the configuration and refresh.',
       'loading': 'Loading MCP status…',
       'loadTimeout': 'MCP status timed out. Refresh to try again.',
       'loadUnavailable': 'MCP status is unavailable. Try again shortly.',
@@ -85,6 +93,8 @@ window.__ModuleLoader__.load({
       'status.reconnecting': 'Reconnecting',
       'status.failed': 'Failed',
       'status.error': 'Error',
+      'status.inactive': 'Not started',
+      'hint.inactive': 'Configuration preview only. This server has not started.',
       'status.sleeping': 'Idle sleep',
       'hint.sleeping': 'Project shared pool released on idle; calling any loaded tool or load_tools wakes it',
       'loadingMode.on-demand': 'On-demand',
@@ -129,6 +139,7 @@ window.__ModuleLoader__.load({
 
     function statusKey(status) {
       if (status === 'connected') return 'status.connected';
+      if (status === 'inactive') return 'status.inactive';
       if (status === 'sleeping') return 'status.sleeping';
       if (status === 'connecting') return 'status.connecting';
       if (status === 'reconnecting') return 'status.reconnecting';
@@ -150,6 +161,35 @@ window.__ModuleLoader__.load({
       const groups = new Map();
       const isHeader = (intervalMs) => intervalMs === 5000;
 
+      // Compare the displayed fields, not timestamps or pool activity. Stop at
+      // the first difference without serializing the entire tool catalog.
+      const summaryKeys = ['totalServers', 'connectedServers', 'failedServers', 'reconnectingServers', 'totalTools', 'loadedTools'];
+      const serverKeys = [
+        'serverName', 'rawKey', 'target', 'sourceFile', 'transport', 'status', 'error',
+        'instructions', 'loadingMode', 'toolCount', 'loadedToolCount',
+      ];
+      function sameList(a, b, equal) {
+        if (a === b) return true;
+        if (!a || !b || a.length !== b.length) return false;
+        return a.every((item, i) => equal(item, b[i]));
+      }
+      function sameTool(a, b) {
+        return a.rawName === b.rawName && a.fullName === b.fullName &&
+          a.loaded === b.loaded && a.description === b.description;
+      }
+      function sameServer(a, b) {
+        return serverKeys.every(k => a[k] === b[k]) &&
+          !!a.nextRetryAtMs === !!b.nextRetryAtMs && (a.attempt > 0) === (b.attempt > 0) &&
+          sameList(a.tools, b.tools, sameTool);
+      }
+      function sameSession(a, b) {
+        return a.sessionId === b.sessionId && a.cwd === b.cwd &&
+          (a.preview === true) === (b.preview === true) &&
+          (a.configError === true) === (b.configError === true) &&
+          summaryKeys.every(k => a.summary?.[k] === b.summary?.[k]) &&
+          sameList(a.servers, b.servers, sameServer);
+      }
+
       function createGroup(key) {
         const listeners = new Map();
         const initial = { key, data: null, error: null, loading: true };
@@ -158,13 +198,20 @@ window.__ModuleLoader__.load({
         let completedAt = null;
         let timer, deadline, controller;
         let manual = false;
-        let queued = false;
+        let refreshing = false; // Covers both a queued refresh and its request.
 
         // Only the 5 s header subscriber can use compact snapshots.
         const headerOnly = () => isHeader(Math.min(...listeners.values()));
         function snapshot(intervalMs) {
-          if (!summaryData || isHeader(intervalMs)) return state;
-          return state.error ? { ...state, data: null } : initial;
+          if (isHeader(intervalMs)) return state;
+          const detail = summaryData && !state.error ? initial : state;
+          return { ...detail, data: summaryData ? null : detail.data, refreshing };
+        }
+
+        function unchanged(summaryOnly, data, error) {
+          if (state.loading || state.error !== error) return false;
+          if (error) return true; // The same failure retains the same last good snapshot.
+          return summaryData === summaryOnly && sameList(state.data.sessions, data.sessions, sameSession);
         }
 
         function schedule() {
@@ -178,11 +225,7 @@ window.__ModuleLoader__.load({
 
         async function load(retry) {
           clearTimeout(timer);
-          if (!listeners.size || (page.hidden && !retry)) return;
-          if (controller) {
-            if (retry && !manual) queued = true;
-            return;
-          }
+          if (!listeners.size || (page.hidden && !retry) || controller) return;
           manual = retry;
           const summaryOnly = headerOnly();
           controller = new AbortController();
@@ -194,25 +237,26 @@ window.__ModuleLoader__.load({
           try {
             const json = await request(key, signal, retry, summaryOnly);
             if (json?.ok === true && Array.isArray(json.sessions)) data = json;
+            else if (json?.ok === false && json.code === 'configError') error = 'configError';
             else error = 'loadUnavailable';
           } catch (err) {
             error = err instanceof SyntaxError ? 'loadUnavailable' : 'loadNetwork';
           } finally {
             clearTimeout(deadline);
             controller = null;
+            if (retry) refreshing = false;
           }
           if (!listeners.size) return;
           if (!signal.aborted || timedOut) {
             completedAt = summaryOnly && !headerOnly() ? null : Date.now();
             if (timedOut) error = 'loadTimeout';
-            if (!error) summaryData = summaryOnly;
-            state = { key, data: error ? state.data : data, error, loading: false };
-            for (const [publish, ms] of listeners) publish(snapshot(ms));
+            if (retry || !unchanged(summaryOnly, data, error)) {
+              if (!error) summaryData = summaryOnly;
+              state = { key, data: error ? state.data : data, error, loading: false };
+              for (const [publish, ms] of listeners) publish(snapshot(ms));
+            }
           }
-          if (queued) {
-            queued = false;
-            return load(true);
-          }
+          if (refreshing) return load(true);
           schedule();
         }
 
@@ -228,7 +272,14 @@ window.__ModuleLoader__.load({
 
         page.addEventListener('visibilitychange', onVisibility);
         return {
-          refresh: () => load(true),
+          refresh() {
+            if (refreshing) return;
+            refreshing = true;
+            for (const [publish, ms] of listeners) {
+              if (!isHeader(ms)) publish(snapshot(ms));
+            }
+            return load(true);
+          },
           subscribe(intervalMs, listener) {
             if (!isHeader(intervalMs) && headerOnly()) completedAt = null;
             listeners.set(listener, intervalMs);
@@ -298,6 +349,7 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = React.useState(!!defaultOpen);
       const [q, setQ] = React.useState('');
       const color = statusColor(server.status);
+      const emptyTools = server.status === 'inactive' ? 'hint.inactive' : 'empty.tools';
 
       const tools = React.useMemo(() => {
         const list = server.tools || [];
@@ -408,7 +460,7 @@ window.__ModuleLoader__.load({
                 : null,
               h('div', { style: { marginTop: 8, maxHeight: 340, overflowY: 'auto', display: 'grid', gap: 6, paddingRight: 2 } },
                 tools.length === 0
-                  ? h('div', { style: { fontSize: 11.5, color: C.muted, padding: '4px 0' } }, server.toolCount === 0 ? t('empty.tools') : t('empty.filter'))
+                  ? h('div', { style: { fontSize: 11.5, color: C.muted, padding: '4px 0' } }, t(server.toolCount === 0 ? emptyTools : 'empty.filter'))
                   : tools.map((tool) => h('div', {
                       key: tool.fullName,
                       style: {
@@ -455,13 +507,14 @@ window.__ModuleLoader__.load({
       const [filter, setFilter] = React.useState('all');
 
       const effectiveId = !scopeAll && propsSessionId ? propsSessionId : undefined;
-      const { data, error, loading, refresh } = useMcpStatus(effectiveId, 3000);
+      const { data, error, loading, refreshing, refresh } = useMcpStatus(effectiveId, 3000);
 
       const sessions = data?.sessions || [];
       const needle = search.trim().toLowerCase();
 
       const sessionBlocks = sessions.map((sess, idx) => {
         const allServers = sess.servers || [];
+        const configError = sess.configError === true;
         const servers = allServers.filter((s) => {
           if (filter === 'connected' && s.status !== 'connected') return false;
           if (filter === 'abnormal' && !(s.status === 'failed' || s.status === 'error' || s.status === 'reconnecting')) return false;
@@ -481,7 +534,13 @@ window.__ModuleLoader__.load({
                 },
               }, (sess.cwd || sess.sessionId || '') + ' · ' + (sess.summary?.connectedServers || 0) + '/' + (sess.summary?.totalServers || 0) + ' ' + t('status.connected'))
             : null,
-          servers.length === 0
+          sess.preview === true
+            ? h('div', { style: { fontSize: 12, color: C.muted, marginBottom: 8 } }, t('preview'))
+            : null,
+          configError && error !== 'configError'
+            ? h('div', { role: 'status', style: { fontSize: 12, color: C.warn, marginBottom: 8 } }, t('configError'))
+            : null,
+          servers.length === 0 && (!configError || allServers.length > 0)
             ? h('div', {
                 style: {
                   fontSize: 12, color: C.muted, padding: '10px 12px', border: '1px dashed ' + C.border, borderRadius: 8, lineHeight: 1.6,
@@ -517,9 +576,9 @@ window.__ModuleLoader__.load({
             }, t('filter.' + f))),
           ),
           h('button', {
-            type: 'button', onClick: refresh,
-            style: { ...btnStyle(C), marginLeft: 'auto' },
-          }, t('refresh')),
+            type: 'button', onClick: refresh, disabled: refreshing, 'aria-busy': refreshing,
+            style: { ...btnStyle(C), marginLeft: 'auto', cursor: refreshing ? 'progress' : 'pointer' },
+          }, t(refreshing ? 'refreshing' : 'refresh')),
         ),
         sessions.length > 0 ? h(SummaryPills, { sessions, t }) : null,
         h('input', {
@@ -607,15 +666,16 @@ window.__ModuleLoader__.load({
       const sessions = data?.sessions || [];
       const sum = sessions.reduce((acc, s) => ({
         total: acc.total + (s.summary?.totalServers || 0),
-        connected: acc.connected + (s.summary?.connectedServers || 0),
+        connected: acc.connected + (s.preview === true ? 0 : s.summary?.connectedServers || 0),
         abnormal: acc.abnormal + (s.summary?.failedServers || 0) + (s.summary?.reconnectingServers ?? (s.servers || []).filter((x) => x.status === 'reconnecting').length),
       }), { total: 0, connected: 0, abnormal: 0 });
-      const dotColor = error || sum.abnormal > 0 ? C.warn : sum.connected > 0 ? C.ok : C.idle;
+      const warning = error || (sessions.some(s => s.configError === true) ? 'configError' : null);
+      const dotColor = warning || sum.abnormal > 0 ? C.warn : sum.connected > 0 ? C.ok : C.idle;
 
       return h('button', {
         id: headerId(sessionId), type: 'button',
-        title: error ? t(error) : t('button.tooltip'),
-        'aria-label': t('section.title'),
+        title: t(warning || 'button.tooltip'),
+        'aria-label': warning ? t('section.title') + ' · ' + t(warning) : t('section.title'),
         'aria-haspopup': 'dialog',
         onClick: () => setDialogSession(sessionId),
         style: {
