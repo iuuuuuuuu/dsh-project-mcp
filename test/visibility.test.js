@@ -1,0 +1,125 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+
+// Run the shipped selectors without mounting the client or opening the host stream.
+const script = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
+const start = script.indexOf('function summarize(');
+const end = script.indexOf('function ToolList(', start);
+assert.ok(start > 0 && end > start);
+const { summarize, matchingServers, groupSources, selectView } = runInNewContext(
+  script.slice(start, end) + '({ summarize, matchingServers, groupSources, selectView })',
+);
+
+const host = { servers: [{ name: 'files', toolCount: 30 }] };
+const active = { serverName: 'files', status: 'connected', loadedToolCount: 1, tools: [{ rawName: 'list', loaded: true }] };
+const kept = { rawName: 'media__inspect', fullName: 'mcp__router__media__inspect', description: 'View Artwork', loaded: true };
+const pending = { rawName: 'docs__write', description: 'Create a report', loaded: false };
+const idle = { serverName: 'router', magpieHub: true, status: 'sleeping', loadedToolCount: 1, tools: [kept, pending] };
+const unloaded = { ...idle, loadedToolCount: 0, tools: [{ ...kept, loaded: false }, pending] };
+const summary = { connectedServers: 1, sleepingServers: 1, totalTools: 3, loadedTools: 2, sleepingLoadedTools: 1 };
+
+test('compact and full views count shared pools once, same-named DSH separately, and registrations per session', () => {
+  const full = [
+    { summary, servers: [active, idle] },
+    { summary: { ...summary, loadedTools: 1, sleepingLoadedTools: 0 }, servers: [active, unloaded] },
+  ];
+  for (const sessions of [full, full.map(({ summary }) => ({ summary }))]) {
+    const counts = summarize({ sessions, connections: { connected: 1, sleeping: 1 } }, host);
+    assert.deepEqual({ ...counts }, { connected: 2, project: 1, sleeping: 1, tools: 6, loaded: 3, retained: 1, abnormal: 0 });
+  }
+});
+
+test('a cold preview can list shared catalogs but cannot claim project connections or registrations', () => {
+  const preview = {
+    preview: true, summary: { ...summary, loadedTools: 0, sleepingLoadedTools: 0 },
+    servers: [{ ...active, loadedToolCount: 0, tools: [{ rawName: 'list', loaded: false }] }, unloaded],
+  };
+  const counts = summarize({ sessions: [preview], connections: { connected: 0, sleeping: 0 } }, host);
+  assert.deepEqual({ ...counts }, { connected: 1, project: 0, sleeping: 0, tools: 0, loaded: 0, retained: 0, abnormal: 0 });
+  assert.equal(matchingServers(preview, 'all', '').length, 2);
+  for (const filter of ['connected', 'sleeping', 'loaded']) assert.equal(matchingServers(preview, filter, '').length, 0);
+});
+
+test('prioritize live connections and retained tools, keeping failures distinct from sleep', () => {
+  const session = {
+    summary: { ...summary, sleepingServers: 2, failedServers: 1, reconnectingServers: 1 },
+    servers: [
+      { serverName: 'broken', status: 'failed' }, { serverName: 'waiting', status: 'reconnecting' },
+      { ...unloaded, serverName: 'quiet' }, idle, active,
+    ],
+  };
+  const names = filter => Array.from(matchingServers(session, filter, ''), row => row.server.serverName);
+  assert.deepEqual(names('all').slice(0, 3), ['files', 'router', 'quiet']);
+  assert.deepEqual(names('connected'), ['files']);
+  assert.deepEqual(names('sleeping'), ['router', 'quiet']);
+  assert.deepEqual(names('abnormal'), ['broken', 'waiting']);
+  const counts = summarize({ sessions: [session] }, { error: true });
+  assert.equal(counts.connected, 1);
+  assert.equal(counts.abnormal, 2);
+});
+
+test('search the loaded subset of a sleeping service by source, tool, description or full name', () => {
+  const session = { servers: [idle, { ...unloaded, serverName: 'quiet' }] };
+  const results = (filter, needle) => Array.from(matchingServers(session, filter, needle),
+    row => [row.server.serverName, ...row.tools.map(tool => tool.rawName)]);
+  for (const needle of ['', 'media', 'inspect', 'artwork', kept.fullName]) {
+    assert.deepEqual(results('loaded', needle), [['router', kept.rawName]], needle);
+  }
+  assert.deepEqual(results('loaded', 'report'), []);
+  assert.deepEqual(results('sleeping', 'report'), [['router', pending.rawName], ['quiet', pending.rawName]]);
+});
+
+test('only a confirmed hub groups 47 prefixed tools by five sources, leaving the router tool separate', () => {
+  const prefixes = ['wiki', 'media', 'git-tools', 'calc', 'docs_2'];
+  const tools = Array.from({ length: 47 }, (_, i) => ({ rawName: `${prefixes[i % 5]}__tool_${i}` }));
+  tools.push({ rawName: 'run_code' });
+  assert.equal(groupSources({ serverName: 'magpie' }, tools), null);
+  const { names, groups } = groupSources(idle, tools);
+  assert.deepEqual([...names], ['calc', 'docs_2', 'git-tools', 'media', 'wiki']);
+  assert.deepEqual(prefixes.map(source => groups.get(source).length), [10, 10, 9, 9, 9]);
+  assert.deepEqual([...groups.get('')], [tools.at(-1)]);
+});
+
+test('ambiguous or incomplete tool names stay visible without inventing sources', () => {
+  const other = ['a__b__c', '__read', 'missing__', 'bad.name__read'].map(rawName => ({ rawName }));
+  const { names, groups } = groupSources(idle, [kept, ...other]);
+  assert.deepEqual([...names], ['media']);
+  assert.deepEqual([...groups.get('')], other);
+});
+
+test('filtering leaves an escape from empty project, preview and zero-loaded views, even with DSH connections', () => {
+  const data = { sessions: [{ servers: [] }] };
+  const current = selectView(data, host, false, 'all', '');
+  assert.equal(current.connected.length, 1);
+  assert.equal(current.empty, 'empty.session');
+  assert.equal(current.filtered, false);
+  assert.equal(selectView(data, host, true, 'all', '').empty, 'empty.all');
+  assert.equal(selectView({ sessions: [{ preview: true }] }, host, false, 'all', '').empty, 'empty.preview');
+  assert.equal(selectView(data, host, false, 'connected', '').empty, undefined);
+  assert.equal(selectView(data, host, false, 'connected', 'missing').empty, 'empty.filter');
+  const loaded = selectView({ sessions: [{ servers: [unloaded] }] }, { loading: true }, false, 'loaded', '');
+  assert.equal(loaded.empty, 'scope.noLoaded');
+  assert.equal(loaded.filtered, true);
+  assert.equal(loaded.showHost, false);
+  const asleep = selectView({ sessions: [{ servers: [unloaded] }] }, host, false, 'all', '');
+  assert.equal(asleep.empty, undefined);
+  assert.equal(asleep.blocks.length, 1);
+});
+
+test('service searches stay compact; tool hits, retained registrations and matching details open directly', () => {
+  const sessions = [{ servers: [{ ...idle, instructions: 'Workspace usage' }] }];
+  const first = (filter, search) => selectView({ sessions }, host, false, filter, search).blocks[0]?.matches[0];
+  assert.equal(first('all', ' ROUTER ').defaultOpen, false);
+  assert.equal(first('loaded', 'ROUTER').defaultOpen, true);
+  const tool = first('sleeping', '  ARTWORK ');
+  assert.equal(tool.defaultOpen, true);
+  assert.deepEqual([...tool.tools], [kept]);
+  const details = first('all', 'workspace');
+  assert.equal(details.defaultOpen, true);
+  assert.equal(details.detailsOnly, true);
+  assert.equal(details.tools.length, 0);
+  assert.equal(first('loaded', 'workspace'), undefined);
+  assert.equal(selectView({ sessions }, host, false, 'connected', ' FILES ').connected[0].name, 'files');
+});

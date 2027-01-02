@@ -9,7 +9,7 @@ window.__ModuleLoader__.load({
 
     const zh = {
       'section.title': 'MCP 服务',
-      'button.tooltip': '查看项目 MCP 加载状态、工具与描述',
+      'button.tooltip': '查看 MCP 连接和项目工具',
       'modal.title': 'MCP 服务状态与工具',
       'scope.current': '当前会话',
       'scope.all': '全部会话',
@@ -17,15 +17,13 @@ window.__ModuleLoader__.load({
       'refreshing': '刷新中…',
       'preview': '会话未启动。以下仅预览项目配置和共享连接，服务尚未挂载到此会话。',
       'close': '关闭',
-      'summary.servers': '服务',
       'summary.connected': '已连接',
-      'summary.tools': '工具总数',
-      'summary.loaded': '当前已加载',
-      'search.placeholder': '筛选服务或工具名称、描述…',
+      'summary.loaded': '已加载工具',
+      'search.placeholder': '搜索服务、工具来源、工具名或描述…',
       'filter.all': '全部',
       'filter.connected': '已连接',
       'filter.abnormal': '异常/重连中',
-      'empty.session': '当前会话未挂载项目 MCP 服务。请检查服务是否已启用，默认配置文件为 .mcp.json、.agents/mcp_config.json 和 .codex/config.toml。',
+      'empty.session': '当前会话未挂载项目 MCP 服务。',
       'empty.filter': '没有匹配的服务或工具。',
       'configError': '项目 MCP 配置有误，列表可能保留上次成功加载的服务。请修正配置后刷新。',
       'loading': '正在读取 MCP 状态…',
@@ -33,7 +31,7 @@ window.__ModuleLoader__.load({
       'loadUnavailable': '暂时无法读取 MCP 状态，请稍后重试。',
       'loadNetwork': '无法连接到 MCP 状态服务，请检查连接。',
       'stale': '当前显示上次读取的结果。',
-      'empty.all': '暂无会话状态。',
+      'empty.all': '所有会话均未挂载项目 MCP 服务。',
       'status.connected': '已连接',
       'status.connecting': '连接中',
       'status.reconnecting': '重连中',
@@ -42,28 +40,53 @@ window.__ModuleLoader__.load({
       'status.inactive': '未启动',
       'hint.inactive': '当前仅预览项目配置，服务尚未启动。',
       'status.sleeping': '闲置休眠',
-      'hint.sleeping': '项目内共享池已闲置自动释放（连接/子进程），直接调用已加载工具或 load_tools 会自动唤醒',
+      'hint.sleeping': '仅保留工具目录，加载或调用时自动唤醒。',
       'loadingMode.on-demand': '按需加载',
       'loadingMode.eager': '全量挂载',
       'loadingMode.loaded-all': '已全量加载',
       'tool.loaded': '已加载',
-      'tool.onDemand': '按需待载',
+      'tool.onDemand': '未加载',
       'label.source': '配置文件',
       'label.target': '连接目标',
       'label.instructions': '服务说明',
       'label.retryPending': '等待重试',
       'label.retryLater': '等待下次检查',
-      'session.cwd': '工作目录',
       'noDesc': '（无描述）',
-      'empty.tools': '该服务暂未列出工具（可能仍在连接或等待重连）。',
+      'empty.tools': '该服务目前没有可列出的工具。',
       'expand': '展开详情',
       'collapse': '收起详情',
-      'sessions.mounted': '个会话已挂载项目 MCP',
+      'summary.project': '项目',
+      'summary.sleeping': '休眠',
+      'summary.asleep': '休眠中保留',
+      'summary.projectTools': '项目工具',
+      'summary.bySession': '共享连接只计一次，已加载工具按会话统计。',
+      'summary.preview': '仅预览',
+      'scope.dsh': 'DSH 已连接',
+      'scope.project': '项目服务',
+      'scope.dshHint': '名称后的数字是 DSH 提供的工具数，不代表本会话已加载。',
+      'scope.dshError': '无法读取 DSH 连接，当前只统计项目。',
+      'scope.dshLoading': '正在读取 DSH 连接…',
+      'scope.projectOnly': '仅统计项目连接',
+      'scope.shared': '共享连接',
+      'scope.nothing': '暂无已连接的服务。',
+      'scope.noLoaded': '当前范围内没有已加载的项目工具。',
+      'filter.sleeping': '休眠',
+      'filter.loaded': '已加载工具',
+      'filter.label': '筛选连接和工具',
+      'label.details': '连接详情',
+      'label.sources': '工具来源',
+      'label.routeTools': '其他工具',
+      'hint.sources': '按名称前缀分组，不代表上游连接状态。',
+      'hint.kept': '连接已休眠，已加载的工具仍可直接调用，使用时自动唤醒。',
+      'empty.preview': '此目录没有可预览的项目 MCP 服务。',
+      'scope.showAll': '查看全部会话',
+      'filter.reset': '返回全部服务',
+      'hint.loaded': '只显示已加载的项目工具，包括休眠服务保留的工具。',
     };
 
     const en = {
       'section.title': 'MCP Servers',
-      'button.tooltip': 'View project MCP status, tools and descriptions',
+      'button.tooltip': 'View MCP connections and project tools',
       'modal.title': 'MCP Status & Tools',
       'scope.current': 'Current session',
       'scope.all': 'All sessions',
@@ -71,15 +94,13 @@ window.__ModuleLoader__.load({
       'refreshing': 'Refreshing…',
       'preview': 'Session not started. Previewing project settings and shared connections only. No servers are mounted here.',
       'close': 'Close',
-      'summary.servers': 'Servers',
       'summary.connected': 'Connected',
-      'summary.tools': 'Tools',
-      'summary.loaded': 'Loaded now',
-      'search.placeholder': 'Filter servers or tools by name, description…',
+      'summary.loaded': 'Loaded tools',
+      'search.placeholder': 'Search servers, sources, tools or descriptions…',
       'filter.all': 'All',
       'filter.connected': 'Connected',
       'filter.abnormal': 'Issues / reconnecting',
-      'empty.session': 'No project MCP servers are mounted for this session. Check that servers are enabled. The default configuration files are .mcp.json, .agents/mcp_config.json and .codex/config.toml.',
+      'empty.session': 'This session has no project MCP servers.',
       'empty.filter': 'No matching servers or tools.',
       'configError': 'Invalid project MCP configuration. The list may include previously loaded servers. Fix the configuration and refresh.',
       'loading': 'Loading MCP status…',
@@ -87,7 +108,7 @@ window.__ModuleLoader__.load({
       'loadUnavailable': 'MCP status is unavailable. Try again shortly.',
       'loadNetwork': 'Cannot reach the MCP status service. Check your connection.',
       'stale': 'Showing the last known status.',
-      'empty.all': 'No session status available.',
+      'empty.all': 'No sessions have project MCP servers.',
       'status.connected': 'Connected',
       'status.connecting': 'Connecting',
       'status.reconnecting': 'Reconnecting',
@@ -96,37 +117,62 @@ window.__ModuleLoader__.load({
       'status.inactive': 'Not started',
       'hint.inactive': 'Configuration preview only. This server has not started.',
       'status.sleeping': 'Idle sleep',
-      'hint.sleeping': 'Project shared pool released on idle; calling any loaded tool or load_tools wakes it',
+      'hint.sleeping': 'Catalog only. Loading or calling a tool wakes the connection.',
       'loadingMode.on-demand': 'On-demand',
       'loadingMode.eager': 'Eager',
       'loadingMode.loaded-all': 'All loaded',
       'tool.loaded': 'Loaded',
-      'tool.onDemand': 'On-demand',
+      'tool.onDemand': 'Not loaded',
       'label.source': 'Config',
       'label.target': 'Target',
       'label.instructions': 'Instructions',
       'label.retryPending': 'Retry scheduled',
       'label.retryLater': 'Waiting for next check',
-      'session.cwd': 'Working directory',
       'noDesc': '(no description)',
-      'empty.tools': 'No tools listed yet (still connecting or waiting to reconnect).',
+      'empty.tools': 'No tools are currently listed for this server.',
       'expand': 'Expand',
       'collapse': 'Collapse',
-      'sessions.mounted': 'session(s) with project MCP',
+      'summary.project': 'Project',
+      'summary.sleeping': 'Sleeping',
+      'summary.asleep': 'Kept while sleeping',
+      'summary.projectTools': 'Project tools',
+      'summary.bySession': 'Shared connections count once. Loaded tools are counted per session.',
+      'summary.preview': 'Preview only',
+      'scope.dsh': 'Connected in DSH',
+      'scope.project': 'Project servers',
+      'scope.dshHint': 'Counts next to names show tools offered by DSH, not tools loaded in this session.',
+      'scope.dshError': 'DSH connections unavailable. Showing project counts only.',
+      'scope.dshLoading': 'Reading DSH connections…',
+      'scope.projectOnly': 'Project connections only',
+      'scope.shared': 'Shared connection',
+      'scope.nothing': 'No servers are connected.',
+      'scope.noLoaded': 'No project tools are loaded in this scope.',
+      'filter.sleeping': 'Sleeping',
+      'filter.loaded': 'Loaded tools',
+      'filter.label': 'Filter connections and tools',
+      'label.details': 'Connection details',
+      'label.sources': 'Tool sources',
+      'label.routeTools': 'Other tools',
+      'hint.sources': 'Grouped by tool name prefix, not upstream connection status.',
+      'hint.kept': 'Connection asleep. Loaded tools remain registered and wake it on use.',
+      'empty.preview': 'No project MCP servers to preview here.',
+      'scope.showAll': 'View all sessions',
+      'filter.reset': 'Show all servers',
+      'hint.loaded': 'Only loaded project tools are shown, including those retained while a server sleeps.',
     };
 
     const C = {
-      bg1: 'var(--dsw-alias-bg-layer-1, #ffffff)',
-      bg2: 'var(--dsw-alias-bg-layer-2, #f5f6f8)',
-      border: 'var(--dsw-alias-border-l1, rgba(127,127,127,0.25))',
-      border2: 'var(--dsw-alias-border-l2, rgba(127,127,127,0.4))',
-      text: 'var(--dsw-alias-label-primary, inherit)',
-      muted: 'var(--dsw-alias-label-secondary, #7a7f87)',
-      brand: 'var(--dsw-alias-brand-primary, #2563eb)',
-      ok: 'var(--dsw-alias-state-success-primary, #22c55e)',
-      warn: 'var(--dsw-alias-state-warn-primary, #f59e0b)',
-      err: 'var(--dsw-alias-state-error-primary, #ef4444)',
-      idle: 'var(--dsw-alias-state-idle-primary, #9ca3af)',
+      bg1: 'var(--dsw-alias-bg-layer-1)',
+      bg2: 'var(--dsw-alias-bg-layer-2)',
+      border: 'var(--dsw-alias-border-l1)',
+      border2: 'var(--dsw-alias-border-l2)',
+      text: 'var(--dsw-alias-label-primary)',
+      muted: 'var(--dsw-alias-label-secondary)',
+      brand: 'var(--dsw-alias-brand-primary)',
+      ok: 'var(--dsw-alias-state-success-primary)',
+      warn: 'var(--dsw-alias-state-warn-primary)',
+      err: 'var(--dsw-alias-state-error-primary)',
+      idle: 'var(--dsw-alias-state-idle-primary)',
     };
 
     function statusColor(status) {
@@ -163,10 +209,13 @@ window.__ModuleLoader__.load({
 
       // Compare the displayed fields, not timestamps or pool activity. Stop at
       // the first difference without serializing the entire tool catalog.
-      const summaryKeys = ['totalServers', 'connectedServers', 'failedServers', 'reconnectingServers', 'totalTools', 'loadedTools'];
+      const summaryKeys = [
+        'totalServers', 'connectedServers', 'sleepingServers', 'failedServers', 'reconnectingServers',
+        'totalTools', 'loadedTools', 'sleepingLoadedTools',
+      ];
       const serverKeys = [
         'serverName', 'rawKey', 'target', 'sourceFile', 'transport', 'status', 'error',
-        'instructions', 'loadingMode', 'toolCount', 'loadedToolCount',
+        'instructions', 'magpieHub', 'loadingMode', 'toolCount', 'loadedToolCount',
       ];
       function sameList(a, b, equal) {
         if (a === b) return true;
@@ -211,7 +260,10 @@ window.__ModuleLoader__.load({
         function unchanged(summaryOnly, data, error) {
           if (state.loading || state.error !== error) return false;
           if (error) return true; // The same failure retains the same last good snapshot.
-          return summaryData === summaryOnly && sameList(state.data.sessions, data.sessions, sameSession);
+          return summaryData === summaryOnly &&
+            state.data.connections?.connected === data.connections?.connected &&
+            state.data.connections?.sleeping === data.connections?.sleeping &&
+            sameList(state.data.sessions, data.sessions, sameSession);
         }
 
         function schedule() {
@@ -345,159 +397,287 @@ window.__ModuleLoader__.load({
       });
     }
 
-    function ServerCard({ server, t, defaultOpen }) {
-      const [open, setOpen] = React.useState(!!defaultOpen);
-      const [q, setQ] = React.useState('');
-      const color = statusColor(server.status);
-      const emptyTools = server.status === 'inactive' ? 'hint.inactive' : 'empty.tools';
+    // A single authorized DSH stream for the page. It describes the host, not any
+    // one agent's registrations, and never crosses the project's loopback API.
+    function createHostConnections() {
+      const listeners = new Set();
+      let remote, active, snapshot = null;
 
-      const tools = React.useMemo(() => {
-        const list = server.tools || [];
-        const needle = q.trim().toLowerCase();
-        if (!needle) return list;
-        return list.filter((x) => (x.rawName || '').toLowerCase().includes(needle) || (x.description || '').toLowerCase().includes(needle));
-      }, [server.tools, q]);
+      function publish(value) {
+        snapshot = value;
+        for (const notify of listeners) notify();
+      }
 
-      return h('div', {
-        style: {
-          border: '1px solid ' + C.border, borderRadius: 8, background: C.bg1,
-          marginBottom: 8, overflow: 'hidden',
+      async function follow(api, subscription) {
+        try {
+          const stream = subscription.stream = api.$stream({
+            name: 'Project MCP: DSH connections',
+            open: signal => api.mcpManager.watch(signal),
+            ended: () => new Error('MCP status stream ended'),
+            carrierFailed: () => {
+              if (active === subscription && !snapshot?.loading) publish({ loading: true });
+            },
+          });
+          for await (const frame of stream) {
+            if (active !== subscription) return;
+            // Retain neither authorization details nor removed or disabled entries.
+            const servers = frame.value
+              .filter(row => row.configured && row.status.state === 'connected')
+              .map(({ name, status }) => ({ name, toolCount: status.toolCount }))
+              .sort((a, b) => a.name.localeCompare(b.name));
+            frame.accept();
+            const prev = snapshot?.servers;
+            if (prev?.length === servers.length && servers.every((s, i) =>
+              s.name === prev[i].name && s.toolCount === prev[i].toolCount)) continue;
+            publish({ servers });
+          }
+        } catch {
+          if (active === subscription) publish({ error: true });
+        }
+      }
+
+      function start() {
+        if (!remote || !listeners.size || active) return;
+        active = {};
+        publish({ loading: true });
+        void follow(remote, active);
+      }
+
+      function stop() {
+        const old = active;
+        active = null;
+        if (snapshot) publish(null);
+        if (old?.stream) void old.stream.dispose().catch(() => {
+          console.warn('Project MCP: could not close the DSH status stream');
+        });
+      }
+
+      return {
+        mount(ctx) {
+          // Namespace and parent service must both be declared. The project
+          // slots still work when the manager is missing or access is denied.
+          return ctx.inject(['remote', 'remote:mcpManager', 'remoteAccess'], scope => {
+            scope.remoteAccess.whenAccess('mcpManager/watch', () => {
+              remote = scope.remote;
+              start();
+              return () => { remote = null; stop(); };
+            });
+          });
         },
-      },
-        h('button', {
-          type: 'button',
-          onClick: () => setOpen((v) => !v),
-          'aria-expanded': open,
-          title: open ? t('collapse') : t('expand'),
-          style: {
-            width: '100%', textAlign: 'left', background: 'transparent', border: 'none', cursor: 'pointer',
-            padding: '10px 12px 8px', color: C.text, font: 'inherit', display: 'block',
-          },
+        subscribe(notify) {
+          listeners.add(notify);
+          start();
+          return () => {
+            listeners.delete(notify);
+            if (!listeners.size) stop();
+          };
         },
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-            h(StatusDot, { color }),
-            h('span', { style: { fontWeight: 600, fontSize: 13.5, wordBreak: 'break-all' } }, server.rawKey || server.serverName),
-            h(Badge, { text: t(statusKey(server.status)), color }),
-            h(Badge, {
-              text: t('loadingMode.' + (server.loadingMode || 'on-demand')),
-              color: server.loadingMode === 'on-demand' ? C.muted : C.brand,
-            }),
-            h('span', { style: { marginLeft: 'auto', fontSize: 11.5, color: C.muted, whiteSpace: 'nowrap' } },
-              server.loadedToolCount + '/' + server.toolCount + ' · ' + (open ? '▾' : '▸')),
+        read: () => snapshot,
+        retry() {
+          if (snapshot?.error) { stop(); start(); }
+        },
+      };
+    }
+
+    const hostConnections = createHostConnections();
+    function useHostConnections() {
+      return React.useSyncExternalStore(hostConnections.subscribe, hostConnections.read);
+    }
+
+    // Count each attached pool once. Registration counts, unlike connections,
+    // belong to individual sessions. Shared pools in a preview are not mounted.
+    function summarize(data, host) {
+      const counts = { project: 0, sleeping: 0, loaded: 0, retained: 0, tools: 0, abnormal: 0 };
+      for (const session of data?.sessions || []) {
+        const s = session.summary || {};
+        counts.abnormal += (s.failedServers || 0) + (s.reconnectingServers || 0);
+        if (session.preview) continue;
+        counts.project += s.connectedServers || 0;
+        counts.sleeping += s.sleepingServers || 0;
+        counts.loaded += s.loadedTools || 0;
+        counts.retained += s.sleepingLoadedTools || 0;
+        counts.tools += s.totalTools || 0;
+      }
+      counts.project = data?.connections?.connected ?? counts.project;
+      counts.sleeping = data?.connections?.sleeping ?? counts.sleeping;
+      counts.connected = counts.project + (host?.servers?.length || 0);
+      return counts;
+    }
+
+    function matchingServers(session, filter, needle) {
+      const matches = [];
+      const includes = text => text?.toLowerCase().includes(needle);
+      for (const server of session.servers || []) {
+        const { status } = server;
+        if (filter === 'connected' || filter === 'sleeping') {
+          if (session.preview || status !== filter) continue;
+        }
+        if (filter === 'abnormal' && !['failed', 'error', 'reconnecting'].includes(status)) continue;
+        let tools = server.tools || [];
+        if (filter === 'loaded') {
+          if (session.preview) continue;
+          tools = tools.filter(tool => tool.loaded);
+          if (!tools.length) continue;
+        }
+        let defaultOpen = filter === 'loaded';
+        let detailsOnly = false;
+        if (needle && !includes(server.rawKey) && !includes(server.serverName)) {
+          tools = tools.filter(tool => includes(tool.rawName) || includes(tool.fullName) || includes(tool.description));
+          if (!tools.length) {
+            if (filter === 'loaded' || !(includes(server.target) || includes(server.instructions))) continue;
+            detailsOnly = true;
+          }
+          defaultOpen = true;
+        }
+        const priority = status === 'connected' ? 0 : server.loadedToolCount ? 1 : status === 'sleeping' ? 2 : 3;
+        matches.push({ server, tools, priority, defaultOpen, detailsOnly });
+      }
+      return matches.sort((a, b) => a.priority - b.priority);
+    }
+
+    // Only a confirmed Magpie hub uses names as source hints. Ambiguous names
+    // stay in the catalog; a source is not a separately verified connection.
+    function groupSources(server, tools) {
+      if (!server.magpieHub) return null;
+      const groups = new Map();
+      for (const tool of tools) {
+        const parts = tool.rawName.split('__');
+        const source = parts.length === 2 && parts[1] && /^[a-zA-Z0-9_-]+$/.test(parts[0]) ? parts[0] : '';
+        if (!groups.has(source)) groups.set(source, []);
+        groups.get(source).push(tool);
+      }
+      const names = [...groups.keys()].filter(Boolean).sort();
+      return names.length ? { groups, names } : null;
+    }
+
+    // A host hit does not suppress the empty project state in the default view.
+    function selectView(data, host, scopeAll, filter, search) {
+      const needle = search.trim().toLowerCase();
+      const showHost = filter === 'all' || filter === 'connected';
+      const connected = showHost && host?.servers
+        ? host.servers.filter(s => s.name.toLowerCase().includes(needle)) : [];
+      const blocks = (data?.sessions || []).map((session, i) => ({ session, i, matches: matchingServers(session, filter, needle) }))
+        .filter(({ session, matches }) => matches.length || session.configError || session.preview)
+        .sort((a, b) => (a.matches[0]?.priority ?? 4) - (b.matches[0]?.priority ?? 4));
+      const filtered = !!needle || filter !== 'all';
+      let empty;
+      if (!blocks.some(b => b.matches.length || b.session.configError) && (!filtered || !connected.length)) {
+        if (needle) empty = 'empty.filter';
+        else if (filter === 'loaded') empty = 'scope.noLoaded';
+        else if (filter === 'connected') empty = 'scope.nothing';
+        else if (filtered) empty = 'empty.filter';
+        else if (blocks.some(b => b.session.preview)) empty = 'empty.preview';
+        else empty = scopeAll ? 'empty.all' : 'empty.session';
+      }
+      return { needle, connected, blocks, filtered, empty, showHost };
+    }
+
+    function ToolList({ tools, t, empty }) {
+      if (!tools.length) return h('div', { style: noteStyle }, t(empty));
+      return h('div', { style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 5, marginTop: 8,
+        maxHeight: 'min(42vh, 360px)', overflowY: 'auto' } },
+        tools.map(tool => h('div', { key: tool.fullName, style: { background: C.bg2, borderRadius: 6, padding: '6px 9px' } },
+          h('div', { style: wrapStyle },
+            h('code', { title: tool.fullName, style: { fontWeight: 600, overflowWrap: 'anywhere' } }, tool.rawName),
+            h(Badge, { text: t(tool.loaded ? 'tool.loaded' : 'tool.onDemand'), color: tool.loaded ? C.ok : C.muted }),
           ),
-          server.target
-            ? h('div', {
-                title: server.target,
-                style: {
-                  marginTop: 5, fontSize: 11, color: C.muted, fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace',
-                  overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-                },
-              }, server.target)
-            : null,
-          !open && server.error
-            ? h('div', {
-                title: server.error,
-                style: {
-                  marginTop: 4, fontSize: 11, color: C.err,
-                  overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-                },
-              }, server.error)
-            : null,
-          !open && server.status === 'sleeping'
-            ? h('div', {
-                style: { marginTop: 4, fontSize: 11, color: C.muted },
-              }, t('hint.sleeping'))
-            : null,
-        ),
-        open
-          ? h('div', { style: { padding: '0 12px 10px', borderTop: '1px dashed ' + C.border } },
-              h('div', { style: { marginTop: 8, display: 'grid', gap: 4, fontSize: 11.5 } },
-                h('div', { style: { color: C.muted, display: 'flex', gap: 6, flexWrap: 'wrap' } },
-                  h('span', null, t('label.target') + ': ' + (server.transport || 'stdio')),
-                  server.nextRetryAtMs || (server.status === 'failed' && server.attempt > 0)
-                    ? h('span', { style: { color: C.warn } },
-                        server.nextRetryAtMs ? t('label.retryPending') : t('label.retryLater'))
-                    : null,
-                ),
-                server.sourceFile
-                  ? h('div', { title: server.sourceFile, style: { color: C.muted, wordBreak: 'break-all' } },
-                      t('label.source') + ': ' + server.sourceFile)
-                  : null,
-              ),
-              server.instructions
-                ? h('div', {
-                    style: {
-                      marginTop: 8, padding: '6px 8px', borderRadius: 6, background: C.bg2,
-                      fontSize: 11.5, lineHeight: 1.55, color: C.text, whiteSpace: 'pre-wrap', wordBreak: 'break-word',
-                      maxHeight: 150, overflowY: 'auto',
-                    },
-                  },
-                    h('div', { style: { fontSize: 10.5, fontWeight: 600, color: C.muted, marginBottom: 3 } }, t('label.instructions')),
-                    server.instructions,
-                  )
-                : null,
-              server.error
-                ? h('div', {
-                    style: {
-                      marginTop: 8, padding: '6px 8px', borderRadius: 6,
-                      background: 'color-mix(in srgb, ' + C.err + ' 10%, transparent)',
-                      border: '1px solid color-mix(in srgb, ' + C.err + ' 28%, transparent)',
-                      color: C.err, fontSize: 11.5, lineHeight: 1.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word',
-                    },
-                  }, server.error)
-                : null,
-              (server.tools || []).length > 6 || q
-                ? h('input', {
-                    type: 'search',
-                    value: q,
-                    onChange: (e) => setQ(e.target.value),
-                    placeholder: t('search.placeholder'),
-                    style: {
-                      marginTop: 8, width: '100%', boxSizing: 'border-box', padding: '5px 8px', fontSize: 11.5,
-                      borderRadius: 6, border: '1px solid ' + C.border, background: C.bg1, color: C.text, outline: 'none',
-                    },
-                  })
-                : null,
-              h('div', { style: { marginTop: 8, maxHeight: 340, overflowY: 'auto', display: 'grid', gap: 6, paddingRight: 2 } },
-                tools.length === 0
-                  ? h('div', { style: { fontSize: 11.5, color: C.muted, padding: '4px 0' } }, t(server.toolCount === 0 ? emptyTools : 'empty.filter'))
-                  : tools.map((tool) => h('div', {
-                      key: tool.fullName,
-                      style: {
-                        padding: '5px 7px', borderRadius: 6, background: C.bg2,
-                        display: 'grid', gap: 3,
-                      },
-                    },
-                      h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
-                        h('code', { style: { fontSize: 11.5, fontWeight: 600, color: C.text, fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace', wordBreak: 'break-all' } }, tool.rawName),
-                        h(Badge, {
-                          text: tool.loaded ? t('tool.loaded') : t('tool.onDemand'),
-                          color: tool.loaded ? C.ok : C.muted,
-                        }),
-                      ),
-                      h('div', {
-                        style: { fontSize: 11, color: C.muted, lineHeight: 1.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word' },
-                      }, tool.description || t('noDesc')),
-                    )),
-              ),
-            )
-          : null,
+          h('div', { style: { ...noteStyle, whiteSpace: 'pre-wrap' } }, tool.description || t('noDesc')),
+        )),
       );
     }
 
-    function SummaryPills({ sessions, t }) {
-      const agg = (sessions || []).reduce((acc, s) => ({
-        servers: acc.servers + (s.summary?.totalServers || 0),
-        connected: acc.connected + (s.summary?.connectedServers || 0),
-        tools: acc.tools + (s.summary?.totalTools || 0),
-        loaded: acc.loaded + (s.summary?.loadedTools || 0),
-      }), { servers: 0, connected: 0, tools: 0, loaded: 0 });
+    function ServerCard({ server, tools, preview, defaultOpen, detailsOnly, t }) {
+      const [open, setOpen] = React.useState(defaultOpen);
+      const [source, setSource] = React.useState(null);
+      const { status, loadedToolCount, toolCount } = server;
+      const sleeping = status === 'sleeping';
+      const color = statusColor(status);
+      const label = t(statusKey(status));
+      const sources = React.useMemo(() => groupSources(server, tools), [server, tools]);
+      const selected = sources?.groups.has(source) ? source : null;
+      const list = selected === null ? tools : sources.groups.get(selected);
+      const retained = !open && loadedToolCount > 0 ? tools.filter(tool => tool.loaded) : [];
+      const retry = server.nextRetryAtMs ? 'label.retryPending' : status === 'failed' && server.attempt > 0 ? 'label.retryLater' : null;
 
-      return h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
-        h(Badge, { text: t('summary.servers') + ' ' + agg.servers, color: C.text }),
-        h(Badge, { text: t('summary.connected') + ' ' + agg.connected, color: agg.connected > 0 ? C.ok : C.muted }),
-        h(Badge, { text: t('summary.tools') + ' ' + agg.tools, color: C.muted }),
-        h(Badge, { text: t('summary.loaded') + ' ' + agg.loaded, color: C.brand }),
+      function sourceButton(name) {
+        const active = open && selected === name;
+        const text = name === null ? t('filter.all') : name || t('label.routeTools');
+        const count = name === null ? tools.length : sources.groups.get(name).length;
+        return h('button', {
+          key: name, type: 'button', 'aria-pressed': active, style: choiceStyle(active),
+          onClick: () => { setSource(name); setOpen(true); },
+        }, text + ' · ' + count);
+      }
+
+      return h('div', { style: {
+        border: '1px solid ' + C.border, borderRadius: 9, background: C.bg1,
+        marginBottom: 8, padding: '0 12px 10px', fontSize: 12, overflowWrap: 'anywhere',
+      } },
+        h('button', {
+          type: 'button', 'aria-expanded': open, title: t(open ? 'collapse' : 'expand'),
+          onClick: () => { setSource(null); setOpen(!open); },
+          style: { ...wrapStyle, width: '100%', textAlign: 'left', background: 'transparent', border: 0,
+            cursor: 'pointer', padding: '10px 0 2px', color: C.text, font: 'inherit', overflowWrap: 'anywhere' },
+        },
+          h(StatusDot, { color }),
+          h('strong', { style: { fontSize: 13.5 } }, server.rawKey || server.serverName),
+          h(Badge, { text: preview && ['connected', 'sleeping'].includes(status) ? t('scope.shared') + ' · ' + label : label, color }),
+          h('span', { style: { color: C.muted, fontSize: 11.5 } }, t('loadingMode.' + (server.loadingMode || 'on-demand'))),
+          h('span', { style: { marginLeft: 'auto', color: loadedToolCount ? C.brand : C.muted } },
+            t('tool.loaded') + ' ' + loadedToolCount + ' / ' + toolCount),
+          h('span', { 'aria-hidden': true, style: { color: C.muted } }, open ? '▾' : '▸'),
+        ),
+        sleeping && !preview ? h('div', { style: noteStyle }, t(loadedToolCount ? 'hint.kept' : 'hint.sleeping')) : null,
+        retained.length ? h('div', { style: { ...wrapStyle, marginTop: 6 } },
+          retained.slice(0, 4).map(tool => h('code', { key: tool.fullName, title: tool.description, style: { color: C.text,
+            background: C.bg2, borderRadius: 4, padding: '2px 5px', fontSize: 11.5 } }, tool.rawName)),
+          retained.length > 4 ? h('button', { type: 'button', onClick: () => setOpen(true),
+            title: t('expand'), style: choiceStyle(false) }, '+' + (retained.length - 4)) : null,
+        ) : null,
+        server.error ? h('div', { style: { ...noteStyle, color: C.err, whiteSpace: 'pre-wrap' } }, server.error) : null,
+        retry ? h('div', { style: { ...noteStyle, color: C.warn } }, t(retry)) : null,
+        sources ? h('div', { style: { marginTop: 8 } },
+          h('div', { style: { ...noteStyle, marginBottom: 4 } },
+            t('label.sources') + ' ' + sources.names.length + ' · ' + t('hint.sources')),
+          h('div', { role: 'group', 'aria-label': t('label.sources'), style: wrapStyle },
+            sourceButton(null), sources.names.map(sourceButton), sources.groups.has('') ? sourceButton('') : null),
+        ) : null,
+        open ? h(React.Fragment, null,
+          h('details', { open: detailsOnly || undefined, style: { ...noteStyle, marginTop: 9 } },
+            h('summary', { style: { cursor: 'pointer' } }, t('label.details') + ' · ' + server.transport),
+            server.target ? h('div', null, t('label.target') + ': ' + server.target) : null,
+            server.sourceFile ? h('div', null, t('label.source') + ': ' + server.sourceFile) : null,
+            server.instructions ? h('div', { style: { whiteSpace: 'pre-wrap' } }, t('label.instructions') + ': ' + server.instructions) : null,
+          ),
+          detailsOnly ? null : h(ToolList, { tools: list, t, empty: status === 'inactive' ? 'hint.inactive' : 'empty.tools' }),
+        ) : null,
+      );
+    }
+
+    const wrapStyle = { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 };
+    const noteStyle = { color: C.muted, fontSize: 11.5, lineHeight: 1.5, marginTop: 4, overflowWrap: 'anywhere' };
+
+    function choiceStyle(active) {
+      return {
+        ...btnStyle(C), padding: '4px 9px', fontSize: 11.5, overflowWrap: 'anywhere',
+        background: active ? 'color-mix(in srgb, ' + C.brand + ' 10%, transparent)' : 'transparent',
+        color: active ? C.brand : C.text, borderColor: active ? C.brand : C.border,
+      };
+    }
+
+    function HostServers({ servers, total, t }) {
+      return h('section', { style: { marginBottom: 14 } },
+        h('div', { style: wrapStyle },
+          h(StatusDot, { color: C.ok }),
+          h('strong', { style: { fontSize: 12 } }, t('scope.dsh') + ' ' + servers.length,
+            servers.length < total ? ' / ' + total : null),
+          h('span', { style: { color: C.muted, fontSize: 11.5 } }, t('scope.dshHint')),
+        ),
+        h('div', { style: { ...wrapStyle, marginTop: 6 } }, servers.map(server =>
+          h('span', { key: server.name, style: { padding: '4px 8px', borderRadius: 6, background: C.bg2,
+            fontSize: 12, overflowWrap: 'anywhere' } }, server.name,
+            h('span', { style: { color: C.muted, marginLeft: 6 } }, server.toolCount)),
+        )),
       );
     }
 
@@ -505,97 +685,85 @@ window.__ModuleLoader__.load({
       const [scopeAll, setScopeAll] = React.useState(!propsSessionId);
       const [search, setSearch] = React.useState('');
       const [filter, setFilter] = React.useState('all');
-
-      const effectiveId = !scopeAll && propsSessionId ? propsSessionId : undefined;
+      const effectiveId = scopeAll ? undefined : propsSessionId;
       const { data, error, loading, refreshing, refresh } = useMcpStatus(effectiveId, 3000);
+      const host = useHostConnections();
+      const counts = summarize(data, host);
+      const { needle, connected, blocks, filtered, empty, showHost } = selectView(data, host, scopeAll, filter, search);
+      const busy = loading || (showHost && host?.loading);
 
-      const sessions = data?.sessions || [];
-      const needle = search.trim().toLowerCase();
-
-      const sessionBlocks = sessions.map((sess, idx) => {
-        const allServers = sess.servers || [];
-        const configError = sess.configError === true;
-        const servers = allServers.filter((s) => {
-          if (filter === 'connected' && s.status !== 'connected') return false;
-          if (filter === 'abnormal' && !(s.status === 'failed' || s.status === 'error' || s.status === 'reconnecting')) return false;
-          if (!needle) return true;
-          const hitServer = (s.rawKey || s.serverName).toLowerCase().includes(needle) || (s.instructions || '').toLowerCase().includes(needle) || (s.target || '').toLowerCase().includes(needle);
-          const hitTool = (s.tools || []).some((x) => (x.rawName || '').toLowerCase().includes(needle) || (x.description || '').toLowerCase().includes(needle));
-          return hitServer || hitTool;
-        });
-
-        return h('div', { key: sess.sessionId || String(idx), style: { marginBottom: 12 } },
-          scopeAll
-            ? h('div', {
-                title: sess.cwd || '',
-                style: {
-                  fontSize: 11.5, fontWeight: 600, color: C.muted, margin: '4px 0 6px',
-                  overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-                },
-              }, (sess.cwd || sess.sessionId || '') + ' · ' + (sess.summary?.connectedServers || 0) + '/' + (sess.summary?.totalServers || 0) + ' ' + t('status.connected'))
-            : null,
-          sess.preview === true
-            ? h('div', { style: { fontSize: 12, color: C.muted, marginBottom: 8 } }, t('preview'))
-            : null,
-          configError && error !== 'configError'
-            ? h('div', { role: 'status', style: { fontSize: 12, color: C.warn, marginBottom: 8 } }, t('configError'))
-            : null,
-          servers.length === 0 && (!configError || allServers.length > 0)
-            ? h('div', {
-                style: {
-                  fontSize: 12, color: C.muted, padding: '10px 12px', border: '1px dashed ' + C.border, borderRadius: 8, lineHeight: 1.6,
-                },
-              }, allServers.length === 0 ? t('empty.session') : t('empty.filter'))
-            : servers.map((s, i) => h(ServerCard, {
-                key: s.serverName,
-                server: s,
-                t,
-                defaultOpen: servers.length <= 2 && i < 2 && !search && filter !== 'all',
-              })),
-        );
-      });
-
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, minHeight: 0, flex: 1 } },
-        h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
-          propsSessionId
-            ? h('div', { style: { display: 'inline-flex', border: '1px solid ' + C.border, borderRadius: 7, overflow: 'hidden' } },
-                h('button', {
-                  type: 'button', onClick: () => setScopeAll(false),
-                  style: segBtnStyle(!scopeAll, C),
-                }, t('scope.current')),
-                h('button', {
-                  type: 'button', onClick: () => setScopeAll(true),
-                  style: segBtnStyle(scopeAll, C),
-                }, t('scope.all')),
-              )
-            : null,
-          h('div', { style: { display: 'inline-flex', border: '1px solid ' + C.border, borderRadius: 7, overflow: 'hidden' } },
-            ['all', 'connected', 'abnormal'].map((f) => h('button', {
-              key: f, type: 'button', onClick: () => setFilter(f),
-              style: segBtnStyle(filter === f, C),
-            }, t('filter.' + f))),
-          ),
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10, minHeight: 0, flex: 1 } },
+        h('div', { style: wrapStyle },
+          propsSessionId ? h('div', { style: { display: 'inline-flex', border: '1px solid ' + C.border, borderRadius: 7 } },
+            [false, true].map(all => h('button', {
+              key: String(all), type: 'button', 'aria-pressed': scopeAll === all,
+              onClick: () => setScopeAll(all), style: segBtnStyle(scopeAll === all, C),
+            }, t(all ? 'scope.all' : 'scope.current'))),
+          ) : null,
+          h('input', {
+            type: 'search', value: search, onChange: e => setSearch(e.target.value),
+            placeholder: t('search.placeholder'), 'aria-label': t('search.placeholder'),
+            style: { flex: '1 1 185px', minWidth: 0, boxSizing: 'border-box', padding: '6px 10px', fontSize: 12,
+              borderRadius: 7, border: '1px solid ' + C.border, background: C.bg2, color: C.text },
+          }),
           h('button', {
-            type: 'button', onClick: refresh, disabled: refreshing, 'aria-busy': refreshing,
+            type: 'button', disabled: refreshing, 'aria-busy': refreshing,
+            onClick: () => { hostConnections.retry(); refresh(); },
             style: { ...btnStyle(C), marginLeft: 'auto', cursor: refreshing ? 'progress' : 'pointer' },
           }, t(refreshing ? 'refreshing' : 'refresh')),
         ),
-        sessions.length > 0 ? h(SummaryPills, { sessions, t }) : null,
-        h('input', {
-          type: 'search', value: search, onChange: (e) => setSearch(e.target.value),
-          placeholder: t('search.placeholder'),
-          style: {
-            width: '100%', boxSizing: 'border-box', padding: '7px 10px', fontSize: 12.5,
-            borderRadius: 7, border: '1px solid ' + C.border, background: C.bg2, color: C.text, outline: 'none',
-          },
-        }),
-        error
-          ? h('div', { role: 'status', style: { fontSize: 11.5, color: C.err } }, t(error), data ? ' ' + t('stale') : null)
-          : null,
-        loading || (!error && !sessions.length)
-          ? h('div', { style: { fontSize: 12, color: C.muted, padding: 8 } }, t(loading ? 'loading' : scopeAll ? 'empty.all' : 'empty.session'))
-          : h('div', { style: { overflowY: 'auto', minHeight: 0, paddingRight: 2, flex: 1 } }, sessionBlocks),
+        h('div', { role: 'group', 'aria-label': t('filter.label'), style: wrapStyle },
+          ['all', 'connected', 'sleeping', 'loaded', 'abnormal'].map(key => h('button', {
+            key, type: 'button', onClick: () => setFilter(key), 'aria-pressed': filter === key,
+            style: choiceStyle(filter === key),
+          }, t('filter.' + key), key !== 'all' && data ? ' ' + counts[key] : null)),
+          !host && showHost ? h('span', { style: noteStyle }, t('scope.projectOnly')) : null,
+          scopeAll ? h('span', { style: noteStyle }, t('summary.bySession')) : null,
+        ),
+        filter === 'loaded' ? h('div', { style: noteStyle }, t('hint.loaded')) : null,
+        error ? h('div', { role: 'status', style: { ...noteStyle, color: C.err } }, t(error), data ? ' ' + t('stale') : null) : null,
+        showHost && host?.error ? h('div', { role: 'status', style: { ...noteStyle, color: C.warn } }, t('scope.dshError')) : null,
+        h('div', { style: { overflowY: 'auto', minHeight: 0, paddingRight: 3, flex: 1 } },
+          connected.length ? h(HostServers, { servers: connected, total: host.servers.length, t }) : null,
+          busy ? h('div', { role: 'status', style: noteStyle }, t(loading ? 'loading' : 'scope.dshLoading')) : null,
+          blocks.map(({ session, i, matches }) => h('section', { key: session.sessionId, style: { marginBottom: 12 } },
+            h('div', { style: { ...wrapStyle, fontSize: 12, marginBottom: 6 } },
+              h('strong', { title: session.cwd, style: { overflowWrap: 'anywhere' } },
+                scopeAll ? (i + 1) + '. ' + (session.cwd || t('scope.project')) : t('scope.project')),
+              scopeAll && session.sessionId === propsSessionId ? h(Badge, { text: t('scope.current'), color: C.brand }) : null,
+              session.preview ? h(Badge, { text: t('summary.preview') }) : null,
+              h('span', { style: { fontSize: 11.5, color: C.muted } },
+                summaryLabel(session, t)),
+            ),
+            session.preview ? h('div', { style: noteStyle }, t('preview')) : null,
+            session.configError && error !== 'configError'
+              ? h('div', { role: 'status', style: { ...noteStyle, color: C.warn } }, t('configError')) : null,
+            matches.map(({ server, tools, defaultOpen, detailsOnly }) => h(ServerCard, {
+              // Explicit view changes reset an old disclosure; polling does not.
+              key: JSON.stringify([server.serverName, server.sourceFile, filter, needle]),
+              server, tools, preview: session.preview, t, defaultOpen, detailsOnly,
+            })),
+          )),
+          !busy && !error && empty ? h('div', { style: { ...wrapStyle, ...noteStyle, padding: '12px 0' } },
+            h('span', { role: 'status' }, t(empty)),
+            filtered ? h('button', { type: 'button', style: btnStyle(C),
+              onClick: () => { setFilter('all'); setSearch(''); } }, t('filter.reset')) : null,
+            !scopeAll && !needle ? h('button', { type: 'button', style: btnStyle(C),
+              onClick: () => setScopeAll(true) }, t('scope.showAll')) : null,
+          ) : null,
+        ),
       );
+    }
+
+    function summaryLabel(session, t) {
+      const s = session.summary || {};
+      if (session.preview) return t('summary.projectTools') + ' ' + (s.totalTools || 0);
+      const parts = [
+        t('summary.connected') + ' ' + (s.connectedServers || 0),
+        t('tool.loaded') + ' ' + (s.loadedTools || 0) + ' / ' + (s.totalTools || 0),
+      ];
+      if (s.sleepingLoadedTools) parts.push(t('summary.asleep') + ' ' + s.sleepingLoadedTools);
+      return parts.join(' · ');
     }
 
     function btnStyle(Cx) {
@@ -658,25 +826,32 @@ window.__ModuleLoader__.load({
 
     const headerId = (sessionId) => NS + '-header-' + sessionId;
 
-    function HeaderButton(props) {
-      const t = props.t || fallbackT;
-      const sessionId = props.sessionId;
+    function HeaderButton({ sessionId, t = fallbackT }) {
       const { data, error } = useMcpStatus(sessionId, 5000);
-
-      const sessions = data?.sessions || [];
-      const sum = sessions.reduce((acc, s) => ({
-        total: acc.total + (s.summary?.totalServers || 0),
-        connected: acc.connected + (s.preview === true ? 0 : s.summary?.connectedServers || 0),
-        abnormal: acc.abnormal + (s.summary?.failedServers || 0) + (s.summary?.reconnectingServers ?? (s.servers || []).filter((x) => x.status === 'reconnecting').length),
-      }), { total: 0, connected: 0, abnormal: 0 });
-      const warning = error || (sessions.some(s => s.configError === true) ? 'configError' : null);
-      const dotColor = warning || sum.abnormal > 0 ? C.warn : sum.connected > 0 ? C.ok : C.idle;
+      const host = useHostConnections();
+      const counts = summarize(data, host);
+      const preview = data?.sessions[0]?.preview;
+      const warning = error || (data?.sessions.some(s => s.configError) ? 'configError' : host?.error ? 'scope.dshError' : null);
+      const color = warning || counts.abnormal ? C.warn : counts.connected ? C.ok : counts.sleeping ? C.brand : C.idle;
+      const ready = data || host?.servers;
+      const label = ready ? t('summary.connected') + ' ' + counts.connected : t(error || 'loading');
+      const info = [t('section.title'), label];
+      if (host?.servers) info.push('DSH ' + host.servers.length);
+      else if (host?.loading) info.push(t('scope.dshLoading'));
+      else if (!host) info.push(t('scope.projectOnly'));
+      if (data) info.push(t('summary.project') + ' ' + (preview ? t('summary.preview') : counts.project));
+      else if (!error) info.push(t('loading'));
+      if (counts.sleeping) info.push(t('summary.sleeping') + ' ' + counts.sleeping);
+      if (counts.abnormal) info.push(t('filter.abnormal') + ' ' + counts.abnormal);
+      if (data && !preview) info.push(t('summary.loaded') + ' ' + counts.loaded + ' / ' + counts.tools);
+      if (counts.retained) info.push(t('summary.asleep') + ' ' + counts.retained);
+      if (warning && ready) info.push(t(warning));
+      const description = info.join(' · ');
 
       return h('button', {
-        id: headerId(sessionId), type: 'button',
-        title: t(warning || 'button.tooltip'),
-        'aria-label': warning ? t('section.title') + ' · ' + t(warning) : t('section.title'),
-        'aria-haspopup': 'dialog',
+        id: headerId(sessionId), type: 'button', 'aria-label': description, 'aria-haspopup': 'dialog',
+        title: [description, host?.servers?.length ? 'DSH: ' + host.servers.map(s => s.name).join(', ') : null,
+          t('button.tooltip')].filter(Boolean).join('\n'),
         onClick: () => setDialogSession(sessionId),
         style: {
           display: 'inline-flex', alignItems: 'center', gap: 5, height: 26, padding: '0 9px',
@@ -684,9 +859,9 @@ window.__ModuleLoader__.load({
           color: C.text, fontSize: 11.5, fontWeight: 500, cursor: 'pointer', whiteSpace: 'nowrap',
         },
       },
-        h(StatusDot, { color: dotColor, size: 7 }),
-        h('span', null, 'MCP'),
-        sum.total > 0 ? h('span', { style: { fontSize: 10.5, color: C.muted } }, String(sum.total)) : null,
+        h(StatusDot, { color, size: 7 }), 'MCP',
+        ready ? h('span', { style: { fontVariantNumeric: 'tabular-nums' } }, label) : null,
+        counts.sleeping ? h('span', { style: { color: C.muted } }, '· ' + t('summary.sleeping') + ' ' + counts.sleeping) : null,
       );
     }
 
@@ -752,6 +927,7 @@ window.__ModuleLoader__.load({
         }, 'magpie-project-mcp-ui:dicts');
 
         fallbackT = ctx.locale.bind(NS);
+        hostConnections.mount(ctx);
 
         ctx.slots.inject('conversation.session.header.actions', () =>
           ctx.slots.register({

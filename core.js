@@ -57,22 +57,47 @@ export function redactSecretText(text) {
     .replace(/\b(?:pat_|ghp_|gho_|sk-)[A-Za-z0-9_-]{8,}/g, '***');
 }
 
+// null selects stdio; an explicitly HTTP entry with no URL must not fall back to a command.
+function httpTarget(entry) {
+  if (entry.type === 'stdio') return null;
+  const url = entry.url || entry.serverUrl || entry.httpUrl;
+  if (typeof url === 'string' && url) return url.trim();
+  return ['http', 'streamable-http', 'streamableHttp'].includes(entry.type) ? '' : null;
+}
+
+/** Match the configured Magpie router, not a server alias or a tool name. */
+export function isMagpieHub(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  const target = httpTarget(entry);
+  if (target !== null) {
+    try {
+      const { protocol, pathname } = new URL(target);
+      return (protocol === 'http:' || protocol === 'https:') && /^\/mcp\/magpie\/hub(?:\/[^/]+)?\/?$/.test(pathname);
+    } catch { return false; }
+  }
+  const { command, args } = entry;
+  return typeof command === 'string' && /(?:^|[\\/])magpie(?:\.exe)?$/i.test(command.trim()) &&
+    Array.isArray(args) && args[0] === 'mcp' && args[1] === 'hub' &&
+    typeof args[2] === 'string' && args[2].trim().length > 0;
+}
+
 /**
  * Human-readable, secret-free target summary for a project MCP entry.
  * HTTP URLs drop query/hash; stdio args mask secret flag values.
  */
 export function summarizeTarget(entry, maxLength = 180) {
   if (!entry || typeof entry !== 'object') return '';
-  const rawUrl = entry.url || entry.serverUrl || entry.httpUrl;
-  if (typeof rawUrl === 'string' && rawUrl.trim() && entry.type !== 'stdio') {
+  const rawUrl = httpTarget(entry);
+  if (rawUrl !== null) {
     // Magpie can put a capability in the router path. Show the origin, not credentials.
     try {
-      const url = new URL(rawUrl.trim());
+      const url = new URL(rawUrl);
       const pathname = url.pathname.startsWith('/mcp/') ? '/mcp/…' : url.pathname;
       return redactSecretText((url.origin + pathname).slice(0, maxLength));
     } catch { return '(invalid URL)'; }
   }
   if (typeof entry.command !== 'string') return '';
+  if (isMagpieHub(entry)) return 'magpie mcp hub …'.slice(0, maxLength);
   const parts = [entry.command.trim()];
   if (Array.isArray(entry.args)) {
     let maskNext = false;
@@ -172,10 +197,6 @@ export function buildServerInput(rawKey, entry, configDir, options, serverName) 
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
   if (entry.disabled === true || entry.enabled === false) return null;
 
-  const rawUrl = entry.url || entry.serverUrl || entry.httpUrl;
-  const httpTypes = new Set(['http', 'streamable-http', 'streamableHttp']);
-  const isHttp = entry.type !== 'stdio' && (httpTypes.has(entry.type) || (typeof rawUrl === 'string' && rawUrl));
-
   const loading = options.eagerServers.includes(rawKey) || options.eagerServers.includes(serverName)
     ? 'eager'
     : options.defaultToolLoading;
@@ -191,10 +212,11 @@ export function buildServerInput(rawKey, entry, configDir, options, serverName) 
   const disabled = entry.disabled_tools ?? entry.disabledTools;
   if (Array.isArray(disabled)) common.disabledTools = disabled;
 
-  if (isHttp) {
-    if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  const url = httpTarget(entry);
+  if (url !== null) {
+    if (!url) return null;
     return {
-      ...common, transport: 'streamable-http', url: rawUrl.trim(),
+      ...common, transport: 'streamable-http', url,
       headers: toStringRecord(entry.http_headers ?? entry.headers),
     };
   }

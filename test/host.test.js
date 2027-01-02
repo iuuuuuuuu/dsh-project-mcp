@@ -379,6 +379,7 @@ test('shared process, isolated loading, header summary and final release', async
   const app = mount(t, [dir, dir]);
   const first = await app.wait('connected');
   assert.equal(first.sharedSubscribers, 2);
+  assert.ok(!('magpieHub' in first));
   assert.equal(fs.statSync(path.join(dir, 'starts')).size, 1);
   const tools = app.agents[0].definitions;
   await tools.get('mcp__example__load_tools').execute({ tools: ['increment'] }, {});
@@ -386,18 +387,26 @@ test('shared process, isolated loading, header summary and final release', async
   assert.equal(result.content[0].text, '1');
   const full = await app.status();
   assert.equal(full.pools, 1);
+  assert.deepEqual(full.connections, { connected: 1, sleeping: 0 });
   assert.deepEqual(full.sessions.map(s => s.summary.loadedTools), [1, 0]);
   const before = app.scans();
   const brief = await app.status('?summary=1');
   assert.equal(app.scans(), before);
+  assert.deepEqual(brief.connections, full.connections);
+  assert.deepEqual(brief.sessions.map(s => s.summary), full.sessions.map(s => s.summary));
   assert.equal(brief.sessions[0].summary.connectedServers, 1);
-  assert.ok(!('servers' in brief.sessions[0]));
+  assert.equal(brief.sessions[0].summary.totalTools, 1);
+  assert.equal(brief.sessions[0].summary.sleepingServers, 0);
+  assert.equal(brief.sessions[0].summary.sleepingLoadedTools, 0);
+  assert.ok(brief.sessions.every(s => !('servers' in s)));
   assert.equal(await app.status('?retryFailed=1', 'HEAD'), undefined);
   app.dispose(0);
   assert.equal((await app.server(1)).sharedSubscribers, 1);
   app.dispose(1);
   await until(() => app.released.size, 'pool release');
-  assert.equal((await app.status()).pools, 0);
+  const released = await app.status();
+  assert.equal(released.pools, 0);
+  assert.deepEqual(released.connections, { connected: 0, sleeping: 0 });
 });
 
 test('a dropped reply never repeats the write and the pool reconnects', async (t) => {
@@ -465,55 +474,141 @@ test('bad cold-session reads signal failure instead of replacing status with an 
   assert.equal(offline.code, undefined);
 });
 
-test('expired HTTP session reconnects without replaying the rejected call', async (t) => {
-  const dir = project(t);
-  let starts = 0, invocations = 0;
+async function httpRouter(t, { route = '/mcp', names = ['increment'], expire = false }) {
+  const router = { starts: 0, calls: [] };
   const http = createServer(async (req, res) => {
     if (req.method !== 'POST') return res.writeHead(405).end();
+    if (req.url !== route) return res.writeHead(404).end();
     let body = '';
     for await (const chunk of req) body += chunk;
-    const { id, method } = JSON.parse(body);
+    const { id, method, params } = JSON.parse(body);
     if (id == null) return res.writeHead(202).end();
-    if (method === 'tools/call') {
-      invocations++;
-      return res.writeHead(404).end();
-    }
     const reply = { jsonrpc: '2.0', id };
     if (method === 'initialize') {
-      res.setHeader('Mcp-Session-Id', `test-${++starts}`);
+      res.setHeader('Mcp-Session-Id', `test-${++router.starts}`);
       reply.result = { protocolVersion: '2025-11-25', capabilities: { tools: {} },
         serverInfo: { name: 'counter', version: '1.0.0' } };
     } else if (method === 'tools/list') {
-      reply.result = { tools: [{ name: 'increment', inputSchema: { type: 'object' } }] };
+      reply.result = { tools: names.map(name => ({ name, inputSchema: { type: 'object' } })) };
+    } else if (method === 'tools/call') {
+      router.calls.push(params.name);
+      if (expire) return res.writeHead(404).end();
+      reply.result = { content: [{ type: 'text', text: params.name }] };
     } else reply.error = { code: -32601, message: 'Method not found' };
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply));
   });
   await new Promise((resolve, reject) => http.once('error', reject).listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => { http.close(resolve); http.closeAllConnections(); }));
-  writeConfig(dir, { url: `http://127.0.0.1:${http.address().port}/mcp` });
+  router.url = `http://127.0.0.1:${http.address().port}${route}`;
+  return router;
+}
+
+test('expired HTTP session reconnects without replaying the rejected call', async (t) => {
+  const dir = project(t);
+  const router = await httpRouter(t, { expire: true });
+  writeConfig(dir, { url: router.url });
   const app = mount(t, [dir], { defaultToolLoading: 'eager' });
-  await app.wait('connected');
+  const server = await app.wait('connected');
+  assert.ok(!('magpieHub' in server));
   const tool = app.agents[0].definitions.get('mcp__example__increment');
   await assert.rejects(tool.execute({}, {}), /outcome unknown/);
   await app.wait('connected');
-  assert.equal(starts, 2);
-  assert.equal(invocations, 1);
+  assert.equal(router.starts, 2);
+  assert.deepEqual(router.calls, ['increment']);
+});
+
+test('a Magpie HTTP hub keeps original tool names and hides its route in live and preview status', async (t) => {
+  const dir = project(t);
+  const router = await httpRouter(t, {
+    route: '/mcp/magpie/hub/codex~example-test', names: ['foo__read', 'run_code'],
+  });
+  writeConfig(dir, { url: router.url });
+  const app = mount(t, [dir]);
+  await app.wait('connected');
+  const tools = app.agents[0].definitions;
+  await tools.get('mcp__example__load_tools').execute({ tools: ['foo__read'] }, {});
+  const live = await app.status();
+  const preview = await app.status('?sessionId=cold');
+  assert.equal(preview.sessions[0].preview, true);
+  for (const state of [live, preview]) {
+    const server = state.sessions[0].servers[0];
+    assert.equal(server.serverName, 'example');
+    assert.equal(server.status, 'connected');
+    assert.equal(server.magpieHub, true);
+    assert.deepEqual(server.tools.map(t => [t.rawName, t.fullName, t.loaded]), [
+      ['foo__read', 'mcp__example__foo__read', state === live],
+      ['run_code', 'mcp__example__run_code', false],
+    ]);
+  }
+  assert.deepEqual(live.connections, { connected: 1, sleeping: 0 });
+  assert.deepEqual(preview.connections, { connected: 0, sleeping: 0 });
+  assert.doesNotMatch(JSON.stringify([live, preview, app.warnings]), /magpie\/hub|example-test/);
+  assert.equal(router.starts, 1);
+  assert.deepEqual(router.calls, []);
+  await tools.get('mcp__example__foo__read').execute({}, {});
+  assert.deepEqual(router.calls, ['foo__read']);
 });
 
 test('joining a sleeping pool leaves it idle until the next explicit tool invocation', async (t) => {
-  const dir = project(t);
+  const dir = project(t), other = project(t);
   writeConfig(dir, counter(dir));
-  const app = mount(t, [dir], { idleReleaseMs: 10000, rescanIntervalMs: 1000 });
+  writeConfig(other, counter(other));
+  const app = mount(t, [dir, dir], { idleReleaseMs: 10000, rescanIntervalMs: 1000 });
   await app.wait('connected');
   const tools = app.agents[0].definitions;
   await tools.get('mcp__example__load_tools').execute({ tools: ['increment'] }, {});
+  const active = await app.server();
+  assert.equal(active.tools[0].loaded, true);
+  assert.equal(active.sharedSubscribers, 2);
   await until(async () => (await app.server()).status === 'sleeping', 'idle release', 15000);
-  app.join('late', dir);
-  const late = (await app.status('?sessionId=late')).sessions[0].servers[0];
-  assert.equal(late.status, 'sleeping');
-  assert.equal(late.loadedToolCount, 0);
-  assert.equal(late.sharedSubscribers, 2);
+  await app.join('late', dir);
+  await app.join('other', other);
+  await app.wait('connected', 'other');
+
+  const full = await app.status();
+  const brief = await app.status('?summary=1');
+  const [original, sibling, late] = full.sessions;
+  assert.deepEqual(original.summary, {
+    totalServers: 1, connectedServers: 0, reconnectingServers: 0, failedServers: 0,
+    sleepingServers: 1, totalTools: 1, loadedTools: 1, sleepingLoadedTools: 1,
+  });
+  assert.deepEqual(full.connections, { connected: 1, sleeping: 1 });
+  assert.deepEqual(brief.connections, full.connections);
+  assert.deepEqual(brief.sessions.map(s => s.summary), full.sessions.map(s => s.summary));
+  assert.ok(brief.sessions.every(s => !('servers' in s)));
+  const independent = await app.status('?sessionId=other&summary=1');
+  assert.deepEqual(independent.connections, { connected: 1, sleeping: 0 });
+  const sleeping = original.servers[0];
+  assert.equal(sleeping.status, 'sleeping');
+  assert.ok(sleeping.sleepingSince > 0);
+  assert.equal(sleeping.loadedToolCount, 1);
+  assert.deepEqual(sleeping.tools, active.tools);
+
+  const preview = await app.status('?sessionId=cold&retryFailed=1');
+  assert.equal(preview.sessions[0].preview, true);
+  assert.deepEqual(preview.connections, { connected: 0, sleeping: 0 });
+  for (const session of [sibling, late, preview.sessions[0]]) {
+    const server = session.servers[0];
+    assert.equal(server.status, 'sleeping');
+    assert.equal(server.sharedSubscribers, 3);
+    assert.equal(server.loadedToolCount, 0);
+    assert.equal(server.tools[0].loaded, false);
+    assert.deepEqual(session.summary, { ...original.summary, loadedTools: 0, sleepingLoadedTools: 0 });
+  }
+  const refreshed = await app.status('?sessionId=0&retryFailed=1');
+  assert.deepEqual(refreshed.connections, { connected: 0, sleeping: 1 });
+  assert.deepEqual(refreshed.sessions[0].summary, original.summary);
+  assert.equal(refreshed.sessions[0].servers[0].sleepingSince, sleeping.sleepingSince);
   assert.equal(fs.statSync(path.join(dir, 'starts')).size, 1);
+  assert.equal(fs.existsSync(path.join(dir, 'count')), false);
+
   assert.equal((await tools.get('mcp__example__increment').execute({}, {})).content[0].text, '1');
+  const awake = await app.status('?summary=1');
+  assert.deepEqual(awake.connections, { connected: 2, sleeping: 0 });
+  assert.equal(awake.sessions[0].summary.sleepingLoadedTools, 0);
+  assert.deepEqual(awake.sessions.map(s => s.summary.loadedTools), [1, 0, 0, 0]);
   assert.equal(fs.statSync(path.join(dir, 'starts')).size, 2);
+  assert.equal(fs.statSync(path.join(dir, 'count')).size, 1);
+  assert.equal(fs.statSync(path.join(other, 'starts')).size, 1);
+  assert.equal(fs.existsSync(path.join(other, 'count')), false);
 });

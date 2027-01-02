@@ -1,7 +1,53 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { buildServerInput, parseConfigText, redactSecretText, resolveOptions, summarizeTarget } from '../core.js';
+import { buildServerInput, isMagpieHub, parseConfigText, redactSecretText, resolveOptions, summarizeTarget } from '../core.js';
+
+test('Magpie stdio hubs match the original executable and subcommand without exposing the project', () => {
+  const args = ['mcp', 'hub', 'codex~example-test'];
+  for (const command of ['magpie', '/opt/magpie.app/Contents/MacOS/magpie', 'C:\\Program Files\\Magpie\\Magpie.exe']) {
+    const entry = { command, args };
+    assert.equal(isMagpieHub(entry), true);
+    assert.equal(summarizeTarget(entry), 'magpie mcp hub …');
+  }
+  const local = { type: 'stdio', command: 'magpie', args: ['mcp', 'hub', 'agent', '--token', 'hidden'] };
+  assert.equal(isMagpieHub(local), true);
+  assert.equal(summarizeTarget(local), 'magpie mcp hub …');
+  assert.equal(isMagpieHub({ command: 'not-magpie', args }), false);
+  assert.equal(isMagpieHub({ command: 'magpie', args: ['mcp', 'hub'] }), false);
+  const direct = { command: 'magpie', args: ['mcp', 'search'], serverName: 'magpie', enabled_tools: ['a__search'] };
+  assert.equal(isMagpieHub(direct), false);
+  assert.equal(summarizeTarget(direct), 'magpie mcp search');
+});
+
+test('Magpie HTTP hubs require an exact router path on the selected transport', () => {
+  const url = 'https://user:dummy@router.invalid/mcp/magpie/hub/codex~example-test?key=hidden#private';
+  for (const field of ['url', 'serverUrl', 'httpUrl']) {
+    const entry = { [field]: url };
+    assert.equal(isMagpieHub(entry), true);
+    assert.equal(buildServerInput('alias', entry, process.cwd(), resolveOptions(), 'alias').url, url);
+    assert.equal(summarizeTarget(entry), 'https://router.invalid/mcp/…');
+  }
+  assert.equal(isMagpieHub({ url: 'http://router.invalid/mcp/magpie/hub' }), true);
+  for (const suffix of ['/mcp/magpie/hub-other', '/mcp/magpie/hub/x/y', '/mcp/run/magpie', '/?next=/mcp/magpie/hub']) {
+    assert.equal(isMagpieHub({ url: 'https://router.invalid' + suffix }), false);
+  }
+  assert.equal(isMagpieHub({ url: 'file:///mcp/magpie/hub' }), false);
+  assert.equal(isMagpieHub({ url: 'invalid' }), false);
+});
+
+test('Hub detection follows the same transport precedence as the connection', () => {
+  const resolve = entry => buildServerInput('alias', entry, process.cwd(), resolveOptions(), 'alias');
+  const local = { type: 'stdio', command: 'node', url: 'https://router.invalid/mcp/magpie/hub' };
+  assert.equal(isMagpieHub(local), false);
+  assert.equal(resolve(local).transport, 'stdio');
+  const remote = { type: 'http', command: 'magpie', args: ['mcp', 'hub', 'agent'] };
+  assert.equal(isMagpieHub(remote), false);
+  assert.equal(resolve(remote), null);
+  remote.serverUrl = 'https://router.invalid/mcp/run/other';
+  assert.equal(isMagpieHub(remote), false);
+  assert.equal(resolve(remote).transport, 'streamable-http');
+});
 
 test('Codex reads only the MCP table including quoted names, headers and sub-tables', () => {
   const url = 'http://localhost:4100/mcp/hidden-route?from=test#tab';

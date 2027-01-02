@@ -9,6 +9,7 @@ import {
   normalizeServerName,
   findConfigFiles,
   parseConfigText,
+  isMagpieHub,
   buildServerInput,
   redactSecretText,
   summarizeTarget,
@@ -844,6 +845,7 @@ export function apply(ctx, rawConfig = {}) {
             invalid.set(serverName, { meta, error: 'Project MCP cannot import credentials or variables from the host environment.' });
             continue;
           }
+          const magpieHub = isMagpieHub(entry);
           const candidate = buildServerInput(rawKey, entry, item.dir, options, serverName);
           if (!candidate) {
             invalid.set(serverName, { meta, error: 'Expected a command or an HTTP URL.' });
@@ -852,6 +854,7 @@ export function apply(ctx, rawConfig = {}) {
           if (candidate.transport === 'streamable-http' && !['http:', 'https:'].includes(new URL(candidate.url).protocol)) {
             throw new Error('Invalid HTTP URL');
           }
+          if (magpieHub) meta.magpieHub = true;
           const key = makePoolKey(meta.sourceFile, serverName, stableStringify(candidate));
           desired.set(serverName, { resolved: candidate, key, meta });
         } catch {
@@ -980,21 +983,38 @@ export function apply(ctx, rawConfig = {}) {
   // Visual status panel snapshot & HTTP API
   // ---------------------------------------------------------------------------
 
-  function buildSnapshot(state, summaryOnly) {
+  function buildSnapshot(state, summaryOnly, attached) {
     const isPreview = !state.agent;
     const summary = {
       totalServers: state.servers.size + state.invalid.size,
       connectedServers: 0,
+      sleepingServers: 0,
       reconnectingServers: 0,
       failedServers: state.invalid.size,
+      totalTools: 0,
+      loadedTools: 0,
+      sleepingLoadedTools: 0,
     };
-    for (const { pool } of state.servers.values()) {
-      if (pool?.status === 'connected') summary.connectedServers++;
-      if (pool?.status === 'reconnecting') summary.reconnectingServers++;
-      if (pool?.status === 'failed' || pool?.status === 'error') summary.failedServers++;
+    for (const { pool, toolDisposers } of state.servers.values()) {
+      if (!pool) continue;
+      // The catalogue belongs to the pool, but only this session owns its registrations.
+      summary.totalTools += pool.tools.size;
+      summary.loadedTools += toolDisposers.size;
+      if (pool.status === 'connected') {
+        summary.connectedServers++;
+        if (!isPreview) attached.connected.add(pool);
+      } else if (pool.status === 'sleeping') {
+        summary.sleepingServers++;
+        summary.sleepingLoadedTools += toolDisposers.size;
+        if (!isPreview) attached.sleeping.add(pool);
+      } else if (pool.status === 'reconnecting') {
+        summary.reconnectingServers++;
+      } else if (pool.status === 'failed' || pool.status === 'error') {
+        summary.failedServers++;
+      }
     }
     const base = { sessionId: state.id, preview: isPreview || undefined, summary, configError: state.configError || undefined };
-    // A collapsed header needs connection counts, not tool scopes or descriptions.
+    // Never enumerate tools for a collapsed header.
     if (summaryOnly) return base;
 
     const servers = [];
@@ -1025,6 +1045,7 @@ export function apply(ctx, rawConfig = {}) {
       servers.push({
         serverName: name,
         rawKey: meta.rawKey || name,
+        magpieHub: meta.magpieHub,
         target: meta.target || '',
         sourceFile: meta.sourceFile || '',
         transport: meta.transport || (String(meta.target || '').startsWith('http') ? 'streamable-http' : 'stdio'),
@@ -1048,8 +1069,6 @@ export function apply(ctx, rawConfig = {}) {
     }
 
     servers.sort((a, b) => a.serverName.localeCompare(b.serverName));
-    summary.totalTools = servers.reduce((n, s) => n + s.toolCount, 0);
-    summary.loadedTools = servers.reduce((n, s) => n + s.loadedToolCount, 0);
     return {
       ...base,
       cwd: state.startDir,
@@ -1166,8 +1185,11 @@ export function apply(ctx, rawConfig = {}) {
             const scope = sid ? [...selected[0].servers.values()].map(entry => entry.pool) : pools.values();
             await refreshPools(scope);
           }
-          const sessions = selected.map((s) => buildSnapshot(s, summaryOnly));
-          res.end(JSON.stringify({ ok: true, generatedAt: Date.now(), pools: pools.size, sessions }));
+          // Deduplicate by pool identity within this request, without exposing pool keys.
+          const attached = { connected: new Set(), sleeping: new Set() };
+          const sessions = selected.map((s) => buildSnapshot(s, summaryOnly, attached));
+          const connections = { connected: attached.connected.size, sleeping: attached.sleeping.size };
+          res.end(JSON.stringify({ ok: true, generatedAt: Date.now(), pools: pools.size, connections, sessions }));
         } catch (err) {
           const code = err instanceof ProjectConfigError ? 'configError' : undefined;
           res.end(JSON.stringify({ ok: false, code, error: redactSecretText(errText(err)), sessions: [] }));

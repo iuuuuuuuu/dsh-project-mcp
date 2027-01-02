@@ -156,6 +156,66 @@ test('unchanged summaries stay quiet, but configuration warnings, counts and man
   off();
 });
 
+// Simulate distinct responses to verify both edges of one visible change. A new
+// timestamp or a freshly parsed copy of the same values must not notify listeners.
+async function checkSnapshotChange(t, key, intervalMs, before, after) {
+  const { poller, requests, tick } = setup(t);
+  const updates = [];
+  const off = poller.subscribe(key, intervalMs, state => updates.push(state.data));
+  const frames = [before, before, after, after, before].map((data, generatedAt) => ({
+    ok: true, generatedAt, ...structuredClone(data),
+  }));
+  for (const [i, frame] of frames.entries()) {
+    await tick(i ? intervalMs : 0);
+    assert.equal(requests[i].summary, intervalMs === 5000);
+    requests[i].resolve(frame);
+    await tick();
+  }
+  off();
+  assert.deepEqual(updates, [null, frames[0], frames[2], frames[4]]);
+}
+
+for (const field of ['sleepingServers', 'sleepingLoadedTools']) {
+  test(`header publishes a change in ${field} alone`, t => {
+    const summary = {
+      totalServers: 3, connectedServers: 1, sleepingServers: 1,
+      totalTools: 4, loadedTools: 2, sleepingLoadedTools: 1,
+    };
+    const snapshot = value => ({ sessions: [{ sessionId: 'a', summary: { ...summary, [field]: value } }] });
+    return checkSnapshotChange(t, 'a', 5000, snapshot(1), snapshot(2));
+  });
+}
+
+test('details publish when the same server gains or loses the Magpie hub marker', t => {
+  const server = { serverName: 'router', status: 'connected', tools: [] };
+  const snapshot = route => ({ sessions: [{ sessionId: 'a', servers: [route] }] });
+  return checkSnapshotChange(t, 'a', 3000, snapshot(server), snapshot({ ...server, magpieHub: true }));
+});
+
+for (const [view, intervalMs] of [['header', 5000], ['details panel', 3000]]) {
+  const session = {
+    sessionId: 'a',
+    summary: { totalServers: 2, connectedServers: 1, sleepingServers: 1, loadedTools: 0, sleepingLoadedTools: 0 },
+  };
+  if (intervalMs === 3000) session.servers = [
+    { serverName: 'first', status: 'connected' },
+    { serverName: 'second', status: 'sleeping' },
+  ];
+  const connections = { connected: 1, sleeping: 1 };
+  for (const field of ['connected', 'sleeping']) {
+    test(`${view} publishes a change in unique connections.${field} with identical sessions`, t => {
+      const sessions = [session, { ...session, sessionId: 'b' }];
+      return checkSnapshotChange(t, '', intervalMs,
+        { sessions, connections }, { sessions, connections: { ...connections, [field]: 2 } });
+    });
+  }
+
+  test(`${view} keeps preview connection counts separate from shared server status`, t => {
+    const preview = { sessions: [{ ...session, preview: true }], connections: { connected: 0, sleeping: 0 } };
+    return checkSnapshotChange(t, 'a', intervalMs, preview, { sessions: [session], connections });
+  });
+}
+
 test('an empty summary still upgrades to a complete snapshot when details open', async (t) => {
   const { poller, requests, tick } = setup(t);
   const header = poller.subscribe('a', 5000, () => {});
