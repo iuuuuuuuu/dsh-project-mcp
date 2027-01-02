@@ -5,14 +5,19 @@ import { runInNewContext } from 'node:vm';
 
 // Run the shipped selectors without mounting the client or opening the host stream.
 const script = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
+const dictStart = script.indexOf('const zh =');
+const dictEnd = script.indexOf('const C =', dictStart);
 const start = script.indexOf('function summarize(');
 const end = script.indexOf('function ToolList(', start);
+assert.ok(dictStart > 0 && dictEnd > dictStart);
 assert.ok(start > 0 && end > start);
-const { summarize, matchingServers, groupSources, selectView } = runInNewContext(
-  script.slice(start, end) + '({ summarize, matchingServers, groupSources, selectView })',
+const { zh, en, summarize, connectionLabels, matchingServers, groupSources, selectView } = runInNewContext(
+  script.slice(dictStart, dictEnd) + script.slice(start, end) +
+  '({ zh, en, summarize, connectionLabels, matchingServers, groupSources, selectView })',
 );
 
 const host = { servers: [{ name: 'files', toolCount: 30 }] };
+const twoHostServers = { servers: [...host.servers, { name: 'docs', toolCount: 8 }] };
 const active = { serverName: 'files', status: 'connected', loadedToolCount: 1, tools: [{ rawName: 'list', loaded: true }] };
 const kept = { rawName: 'media__inspect', fullName: 'mcp__router__media__inspect', description: 'View Artwork', loaded: true };
 const pending = { rawName: 'docs__write', description: 'Create a report', loaded: false };
@@ -27,8 +32,42 @@ test('compact and full views count shared pools once, same-named DSH separately,
   ];
   for (const sessions of [full, full.map(({ summary }) => ({ summary }))]) {
     const counts = summarize({ sessions, connections: { connected: 1, sleeping: 1 } }, host);
-    assert.deepEqual({ ...counts }, { connected: 2, project: 1, sleeping: 1, tools: 6, loaded: 3, retained: 1, abnormal: 0 });
+    assert.deepEqual({ ...counts }, { dsh: 1, project: 1, sleeping: 1, tools: 6, loaded: 3, retained: 1, abnormal: 0 });
   }
+});
+
+test('each connection count stays unknown until its own source reports, including an empty result', () => {
+  const counts = (data, status) => {
+    const result = summarize(data, status);
+    assert.equal('connected' in result, false);
+    return [result.dsh, result.project];
+  };
+  assert.deepEqual(counts(null, null), [null, null]);
+  assert.deepEqual(counts(null, twoHostServers), [2, null]);
+  assert.deepEqual(counts({ sessions: [] }, twoHostServers), [2, 0]);
+  assert.deepEqual(counts({ sessions: [] }, { servers: [] }), [0, 0]);
+  for (const unavailable of [null, { loading: true }, { error: true }]) {
+    assert.deepEqual(counts({ sessions: [{ summary }] }, unavailable), [null, 1]);
+  }
+});
+
+test('localized connection labels preserve zero and distinguish loading, failure and missing DSH access', () => {
+  const labels = (data, status, error = null, dict = zh) =>
+    [...connectionLabels(summarize(data, status), status, error, key => dict[key])];
+  const live = { sessions: [{ summary }] };
+  assert.deepEqual(labels(live, twoHostServers), ['DSH 2', '项目 1']);
+  assert.deepEqual(labels({ sessions: [] }, { servers: [] }, null, en), ['DSH 0', 'Project 0']);
+  assert.deepEqual(labels({ sessions: [] }, { loading: true }), ['DSH …', '项目 0']);
+  assert.deepEqual(labels(null, { error: true }), ['DSH —', '项目 …']);
+  assert.deepEqual(labels(null, twoHostServers, 'loadNetwork'), ['DSH 2', '项目 —']);
+  assert.deepEqual(labels(live, null), ['项目 1']);
+});
+
+test('the connected filter keeps both same-named sources and excludes sleeping registrations', () => {
+  const data = { sessions: [{ summary, servers: [active, idle] }] };
+  const view = selectView(data, host, false, 'connected', '');
+  assert.deepEqual([...view.connected], host.servers);
+  assert.deepEqual([...view.blocks].flatMap(block => block.matches.map(row => row.server)), [active]);
 });
 
 test('a cold preview can list shared catalogs but cannot claim project connections or registrations', () => {
@@ -37,7 +76,7 @@ test('a cold preview can list shared catalogs but cannot claim project connectio
     servers: [{ ...active, loadedToolCount: 0, tools: [{ rawName: 'list', loaded: false }] }, unloaded],
   };
   const counts = summarize({ sessions: [preview], connections: { connected: 0, sleeping: 0 } }, host);
-  assert.deepEqual({ ...counts }, { connected: 1, project: 0, sleeping: 0, tools: 0, loaded: 0, retained: 0, abnormal: 0 });
+  assert.deepEqual({ ...counts }, { dsh: 1, project: 0, sleeping: 0, tools: 0, loaded: 0, retained: 0, abnormal: 0 });
   assert.equal(matchingServers(preview, 'all', '').length, 2);
   for (const filter of ['connected', 'sleeping', 'loaded']) assert.equal(matchingServers(preview, filter, '').length, 0);
 });
@@ -56,7 +95,8 @@ test('prioritize live connections and retained tools, keeping failures distinct 
   assert.deepEqual(names('sleeping'), ['router', 'quiet']);
   assert.deepEqual(names('abnormal'), ['broken', 'waiting']);
   const counts = summarize({ sessions: [session] }, { error: true });
-  assert.equal(counts.connected, 1);
+  assert.equal(counts.dsh, null);
+  assert.equal(counts.project, 1);
   assert.equal(counts.abnormal, 2);
 });
 

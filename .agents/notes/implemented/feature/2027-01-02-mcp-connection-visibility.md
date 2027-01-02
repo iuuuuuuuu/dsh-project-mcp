@@ -8,7 +8,7 @@ Status: implemented
 
 ## Decision
 
-标题栏和[详情弹窗](../simplification/2026-12-31-mcp-environment-row.md)显示两类实际连接之和，分别列出 DSH 与项目服务。同名不代表同一条连接。DSH 的 `mcpManager/watch` 没有会话参数；只有原生全局权限允许时，页面才共用一条只读订阅，只保留仍在配置或注册中且状态为 `connected` 的名称与目录数。Cordis 需要分别声明 `remote`、`remote:mcpManager` 和 `remoteAccess`，子命名空间不授予父服务访问权。撤权、断线或最后一个视图退出时清除结果。
+标题栏和[详情弹窗](../simplification/2026-12-31-mcp-environment-row.md)共用两类实际连接的统计结果，[入口按来源分列数量](2027-01-02-mcp-scope-counts.md)。同名不代表同一条连接。DSH 的 `mcpManager/watch` 没有会话参数；只有原生全局权限允许时，页面才共用一条只读订阅，只保留仍在配置或注册中且状态为 `connected` 的名称与目录数。Cordis 需要分别声明 `remote`、`remote:mcpManager` 和 `remoteAccess`，子命名空间不授予父服务访问权。撤权、断线或最后一个视图退出时清除结果。
 
 [项目摘要](../bug-fix/2026-12-30-status-polling.md)在请求选定的会话内按池对象分别去重已连接和休眠的服务，不返回池键。预览能看共享目录，但不计挂载。工具总数取自池的目录，已加载数取自各会话实际注册的业务工具；服务休眠后，本会话仍然注册的业务工具才计入休眠保留数。已加载筛选不要求连接在线，查看目录不会加载工具或唤醒服务。
 

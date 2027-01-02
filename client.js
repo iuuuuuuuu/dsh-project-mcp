@@ -17,8 +17,8 @@ window.__ModuleLoader__.load({
       'refreshing': '刷新中…',
       'preview': '会话未启动。以下仅预览项目配置和共享连接，服务尚未挂载到此会话。',
       'close': '关闭',
-      'summary.connected': '已连接',
-      'summary.loaded': '已加载工具',
+      'summary.projectConnected': '项目已连接',
+      'summary.loaded': '项目已加载工具',
       'search.placeholder': '搜索服务、工具来源、工具名或描述…',
       'filter.all': '全部',
       'filter.connected': '已连接',
@@ -56,7 +56,6 @@ window.__ModuleLoader__.load({
       'expand': '展开详情',
       'collapse': '收起详情',
       'summary.project': '项目',
-      'summary.sleeping': '休眠',
       'summary.asleep': '休眠中保留',
       'summary.projectTools': '项目工具',
       'summary.bySession': '共享连接只计一次，已加载工具按会话统计。',
@@ -70,7 +69,7 @@ window.__ModuleLoader__.load({
       'scope.shared': '共享连接',
       'scope.nothing': '暂无已连接的服务。',
       'scope.noLoaded': '当前范围内没有已加载的项目工具。',
-      'filter.sleeping': '休眠',
+      'filter.sleeping': '项目休眠',
       'filter.loaded': '已加载工具',
       'filter.label': '筛选连接和工具',
       'label.details': '连接详情',
@@ -94,8 +93,8 @@ window.__ModuleLoader__.load({
       'refreshing': 'Refreshing…',
       'preview': 'Session not started. Previewing project settings and shared connections only. No servers are mounted here.',
       'close': 'Close',
-      'summary.connected': 'Connected',
-      'summary.loaded': 'Loaded tools',
+      'summary.projectConnected': 'Connected in project',
+      'summary.loaded': 'Loaded project tools',
       'search.placeholder': 'Search servers, sources, tools or descriptions…',
       'filter.all': 'All',
       'filter.connected': 'Connected',
@@ -133,7 +132,6 @@ window.__ModuleLoader__.load({
       'expand': 'Expand',
       'collapse': 'Collapse',
       'summary.project': 'Project',
-      'summary.sleeping': 'Sleeping',
       'summary.asleep': 'Kept while sleeping',
       'summary.projectTools': 'Project tools',
       'summary.bySession': 'Shared connections count once. Loaded tools are counted per session.',
@@ -147,7 +145,7 @@ window.__ModuleLoader__.load({
       'scope.shared': 'Shared connection',
       'scope.nothing': 'No servers are connected.',
       'scope.noLoaded': 'No project tools are loaded in this scope.',
-      'filter.sleeping': 'Sleeping',
+      'filter.sleeping': 'Sleeping (project)',
       'filter.loaded': 'Loaded tools',
       'filter.label': 'Filter connections and tools',
       'label.details': 'Connection details',
@@ -487,7 +485,10 @@ window.__ModuleLoader__.load({
     // Count each attached pool once. Registration counts, unlike connections,
     // belong to individual sessions. Shared pools in a preview are not mounted.
     function summarize(data, host) {
-      const counts = { project: 0, sleeping: 0, loaded: 0, retained: 0, tools: 0, abnormal: 0 };
+      const counts = {
+        dsh: host?.servers?.length ?? null, project: data ? 0 : null,
+        sleeping: 0, loaded: 0, retained: 0, tools: 0, abnormal: 0,
+      };
       for (const session of data?.sessions || []) {
         const s = session.summary || {};
         counts.abnormal += (s.failedServers || 0) + (s.reconnectingServers || 0);
@@ -500,8 +501,15 @@ window.__ModuleLoader__.load({
       }
       counts.project = data?.connections?.connected ?? counts.project;
       counts.sleeping = data?.connections?.sleeping ?? counts.sleeping;
-      counts.connected = counts.project + (host?.servers?.length || 0);
       return counts;
+    }
+
+    // Both views use the same unfiltered scope counts. Unknown is not zero.
+    function connectionLabels(counts, host, error, t) {
+      const labels = [];
+      if (host) labels.push('DSH ' + (counts.dsh ?? (host.loading ? '…' : '—')));
+      labels.push(t('summary.project') + ' ' + (counts.project ?? (error ? '—' : '…')));
+      return labels;
     }
 
     function matchingServers(session, filter, needle) {
@@ -689,6 +697,7 @@ window.__ModuleLoader__.load({
       const { data, error, loading, refreshing, refresh } = useMcpStatus(effectiveId, 3000);
       const host = useHostConnections();
       const counts = summarize(data, host);
+      const connections = connectionLabels(counts, host, error, t).join(' · ');
       const { needle, connected, blocks, filtered, empty, showHost } = selectView(data, host, scopeAll, filter, search);
       const busy = loading || (showHost && host?.loading);
 
@@ -716,7 +725,8 @@ window.__ModuleLoader__.load({
           ['all', 'connected', 'sleeping', 'loaded', 'abnormal'].map(key => h('button', {
             key, type: 'button', onClick: () => setFilter(key), 'aria-pressed': filter === key,
             style: choiceStyle(filter === key),
-          }, t('filter.' + key), key !== 'all' && data ? ' ' + counts[key] : null)),
+          }, t('filter.' + key), key === 'connected' ? ' · ' + connections :
+            key !== 'all' && data ? ' ' + counts[key] : null)),
           !host && showHost ? h('span', { style: noteStyle }, t('scope.projectOnly')) : null,
           scopeAll ? h('span', { style: noteStyle }, t('summary.bySession')) : null,
         ),
@@ -759,7 +769,7 @@ window.__ModuleLoader__.load({
       const s = session.summary || {};
       if (session.preview) return t('summary.projectTools') + ' ' + (s.totalTools || 0);
       const parts = [
-        t('summary.connected') + ' ' + (s.connectedServers || 0),
+        t('summary.projectConnected') + ' ' + (s.connectedServers || 0),
         t('tool.loaded') + ' ' + (s.loadedTools || 0) + ' / ' + (s.totalTools || 0),
       ];
       if (s.sleepingLoadedTools) parts.push(t('summary.asleep') + ' ' + s.sleepingLoadedTools);
@@ -826,26 +836,38 @@ window.__ModuleLoader__.load({
 
     const headerId = (sessionId) => NS + '-header-' + sessionId;
 
+    function ServerIcon({ size, color }) {
+      return h('svg', {
+        'aria-hidden': true, width: size, height: size, viewBox: '0 0 16 16',
+        fill: 'none', stroke: color || 'currentColor', strokeWidth: 1.2, strokeLinecap: 'round', strokeLinejoin: 'round',
+      },
+        h('rect', { x: 1.5, y: 2, width: 13, height: 5, rx: 1.5 }),
+        h('rect', { x: 1.5, y: 9, width: 13, height: 5, rx: 1.5 }),
+        h('path', { d: 'M4 4.5h1m-1 7h1' }),
+      );
+    }
+
     function HeaderButton({ sessionId, t = fallbackT }) {
       const { data, error } = useMcpStatus(sessionId, 5000);
       const host = useHostConnections();
       const counts = summarize(data, host);
       const preview = data?.sessions[0]?.preview;
-      const warning = error || (data?.sessions.some(s => s.configError) ? 'configError' : host?.error ? 'scope.dshError' : null);
-      const color = warning || counts.abnormal ? C.warn : counts.connected ? C.ok : counts.sleeping ? C.brand : C.idle;
-      const ready = data || host?.servers;
-      const label = ready ? t('summary.connected') + ' ' + counts.connected : t(error || 'loading');
-      const info = [t('section.title'), label];
-      if (host?.servers) info.push('DSH ' + host.servers.length);
-      else if (host?.loading) info.push(t('scope.dshLoading'));
-      else if (!host) info.push(t('scope.projectOnly'));
-      if (data) info.push(t('summary.project') + ' ' + (preview ? t('summary.preview') : counts.project));
+      const labels = connectionLabels(counts, host, error, t);
+      const warning = error || (data?.sessions.some(s => s.configError) && 'configError');
+      const color = warning || host?.error || counts.abnormal ? C.warn
+        : counts.dsh || counts.project ? C.ok : counts.sleeping ? C.brand : C.idle;
+      const info = [t('section.title')];
+      if (counts.dsh !== null) info.push(t('scope.dsh') + ' ' + counts.dsh);
+      else info.push(t(!host ? 'scope.projectOnly' : host.loading ? 'scope.dshLoading' : 'scope.dshError'));
+      if (data) info.push(t('summary.projectConnected') + ' ' + counts.project);
       else if (!error) info.push(t('loading'));
-      if (counts.sleeping) info.push(t('summary.sleeping') + ' ' + counts.sleeping);
+      if (preview) info.push(t('summary.preview'));
+      if (counts.sleeping) info.push(t('filter.sleeping') + ' ' + counts.sleeping);
       if (counts.abnormal) info.push(t('filter.abnormal') + ' ' + counts.abnormal);
       if (data && !preview) info.push(t('summary.loaded') + ' ' + counts.loaded + ' / ' + counts.tools);
       if (counts.retained) info.push(t('summary.asleep') + ' ' + counts.retained);
-      if (warning && ready) info.push(t(warning));
+      if (warning) info.push(t(warning));
+      if (data && error) info.push(t('stale'));
       const description = info.join(' · ');
 
       return h('button', {
@@ -854,14 +876,21 @@ window.__ModuleLoader__.load({
           t('button.tooltip')].filter(Boolean).join('\n'),
         onClick: () => setDialogSession(sessionId),
         style: {
-          display: 'inline-flex', alignItems: 'center', gap: 5, height: 26, padding: '0 9px',
+          display: 'inline-flex', alignItems: 'center', gap: 2, height: 24, padding: '0 4px',
           borderRadius: 999, border: '1px solid ' + C.border, background: C.bg2,
-          color: C.text, fontSize: 11.5, fontWeight: 500, cursor: 'pointer', whiteSpace: 'nowrap',
+          fontFamily: 'inherit', fontSize: 11, fontWeight: 500, fontVariantNumeric: 'tabular-nums',
+          lineHeight: '14px', color: C.text, cursor: 'pointer', whiteSpace: 'nowrap',
         },
       },
-        h(StatusDot, { color, size: 7 }), 'MCP',
-        ready ? h('span', { style: { fontVariantNumeric: 'tabular-nums' } }, label) : null,
-        counts.sleeping ? h('span', { style: { color: C.muted } }, '· ' + t('summary.sleeping') + ' ' + counts.sleeping) : null,
+        h(ServerIcon, { size: 12, color }),
+        labels.map((label, i) => h('span', {
+          key: i, style: i ? { borderInlineStart: '1px solid ' + C.border2, paddingInlineStart: 3 } : undefined,
+        }, label)),
+        counts.sleeping ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 1, color: C.muted } },
+          h('svg', { 'aria-hidden': true, width: 10, height: 10, viewBox: '0 0 16 16', fill: 'currentColor' },
+            h('path', { d: 'M13.8 10.4A6.3 6.3 0 0 1 5.6 2.2a6.3 6.3 0 1 0 8.2 8.2Z' })),
+          counts.sleeping,
+        ) : null,
       );
     }
 
@@ -897,16 +926,7 @@ window.__ModuleLoader__.load({
             setDialogSession(sessionId);
           },
         },
-          h('span', { 'data-row-part': 'icon', 'aria-hidden': true },
-            h('svg', {
-              viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',
-              strokeWidth: 1.2, strokeLinecap: 'round', strokeLinejoin: 'round',
-            },
-              h('rect', { x: 1.5, y: 2, width: 13, height: 5, rx: 1.5 }),
-              h('rect', { x: 1.5, y: 9, width: 13, height: 5, rx: 1.5 }),
-              h('path', { d: 'M4 4.5h1m-1 7h1' }),
-            ),
-          ),
+          h('span', { 'data-row-part': 'icon', 'aria-hidden': true }, h(ServerIcon)),
           h('span', { 'data-row-part': 'content' }, t('section.title')),
         ),
       );
