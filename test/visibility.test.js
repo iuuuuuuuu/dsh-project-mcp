@@ -11,9 +11,13 @@ const start = script.indexOf('function summarize(');
 const end = script.indexOf('function ToolList(', start);
 assert.ok(dictStart > 0 && dictEnd > dictStart);
 assert.ok(start > 0 && end > start);
-const { zh, en, summarize, connectionLabels, matchingServers, groupSources, selectView } = runInNewContext(
+const {
+  zh, en, summarize, connectionValues, connectionLabels, summaryMaxHeight, placeSummary,
+  matchingServers, groupSources, selectView,
+} = runInNewContext(
   script.slice(dictStart, dictEnd) + script.slice(start, end) +
-  '({ zh, en, summarize, connectionLabels, matchingServers, groupSources, selectView })',
+  '({ zh, en, summarize, connectionValues, connectionLabels, summaryMaxHeight, placeSummary, ' +
+  'matchingServers, groupSources, selectView })',
 );
 
 const host = { servers: [{ name: 'files', toolCount: 30 }] };
@@ -61,6 +65,38 @@ test('localized connection labels preserve zero and distinguish loading, failure
   assert.deepEqual(labels(null, { error: true }), ['DSH —', '项目 …']);
   assert.deepEqual(labels(null, twoHostServers, 'loadNetwork'), ['DSH 2', '项目 —']);
   assert.deepEqual(labels(live, null), ['项目 1']);
+});
+
+test('icon values keep numeric counts and distinguish missing access, loading and uncached errors', () => {
+  const values = (data, status, error = null) => ({ ...connectionValues(summarize(data, status), status, error) });
+  assert.deepEqual(values({ sessions: [{ summary }] }, twoHostServers, 'loadTimeout'), { dsh: 2, project: 1 });
+  assert.deepEqual(values({ sessions: [] }, { servers: [] }, 'loadNetwork'), { dsh: 0, project: 0 });
+  assert.deepEqual(values(null, null), { dsh: null, project: '…' });
+  assert.deepEqual(values(null, { loading: true }, 'loadNetwork'), { dsh: '…', project: '—' });
+  assert.deepEqual(values(null, { error: true }), { dsh: '—', project: '…' });
+});
+
+test('hover summary centers flush below or above the trigger and stays inside narrow viewports', () => {
+  const anchor = { left: 300, right: 380, top: 200, bottom: 226 };
+  const place = (rect, width, height) => ({ ...placeSummary(rect, 240, 100, width, height) });
+  const exactFit = anchor.bottom + 100 + 8;
+  assert.deepEqual(place(anchor, 800, exactFit), { left: 220, top: 226 });
+  assert.deepEqual(place(anchor, 800, exactFit - 1), { left: 220, top: 100 });
+  assert.deepEqual(place({ ...anchor, left: 0, right: 80 }, 320, 500), { left: 8, top: 226 });
+  assert.deepEqual(place({ ...anchor, left: 240, right: 320 }, 320, 500), { left: 72, top: 226 });
+  const clipped = place({ left: 80, right: 160, top: 55, bottom: 81 }, 260, 136);
+  assert.ok(clipped.top >= 8 && clipped.top + 100 <= 136 - 8);
+});
+
+test('a short viewport caps the summary on one side without covering the trigger', () => {
+  const fit = (top, bottom) => {
+    const anchor = { left: 80, right: 160, top, bottom };
+    const height = Math.min(100, summaryMaxHeight(anchor, 136));
+    return { height, top: placeSummary(anchor, 240, height, 260, 136).top };
+  };
+  assert.deepEqual(fit(55, 81), { height: 47, top: 81 });
+  assert.deepEqual(fit(84, 110), { height: 76, top: 8 });
+  assert.equal(summaryMaxHeight({ top: 4, bottom: 30 }, 34), 0);
 });
 
 test('the connected filter keeps both same-named sources and excludes sleeping registrations', () => {

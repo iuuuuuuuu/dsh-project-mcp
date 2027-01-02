@@ -9,7 +9,7 @@ window.__ModuleLoader__.load({
 
     const zh = {
       'section.title': 'MCP 服务',
-      'button.tooltip': '查看 MCP 连接和项目工具',
+      'button.details': '查看完整详情',
       'modal.title': 'MCP 服务状态与工具',
       'scope.current': '当前会话',
       'scope.all': '全部会话',
@@ -85,7 +85,7 @@ window.__ModuleLoader__.load({
 
     const en = {
       'section.title': 'MCP Servers',
-      'button.tooltip': 'View MCP connections and project tools',
+      'button.details': 'View full details',
       'modal.title': 'MCP Status & Tools',
       'scope.current': 'Current session',
       'scope.all': 'All sessions',
@@ -504,12 +504,35 @@ window.__ModuleLoader__.load({
       return counts;
     }
 
-    // Both views use the same unfiltered scope counts. Unknown is not zero.
+    // Preserve a confirmed zero. The two sources can finish independently.
+    function connectionValues(counts, host, error) {
+      return {
+        dsh: host ? counts.dsh ?? (host.loading ? '…' : '—') : null,
+        project: counts.project ?? (error ? '—' : '…'),
+      };
+    }
+
     function connectionLabels(counts, host, error, t) {
+      const { dsh, project } = connectionValues(counts, host, error);
       const labels = [];
-      if (host) labels.push('DSH ' + (counts.dsh ?? (host.loading ? '…' : '—')));
-      labels.push(t('summary.project') + ' ' + (counts.project ?? (error ? '—' : '…')));
+      if (dsh !== null) labels.push('DSH ' + dsh);
+      labels.push(t('summary.project') + ' ' + project);
       return labels;
+    }
+
+    // Keep the trigger reachable even when neither side fits the full card.
+    function summaryMaxHeight(anchor, viewHeight) {
+      return Math.max(0, Math.max(anchor.top, viewHeight - anchor.bottom) - 8);
+    }
+
+    function placeSummary(anchor, width, height, viewWidth, viewHeight) {
+      const clamp = (value, limit) => Math.max(8, Math.min(value, limit - 8));
+      const below = viewHeight - anchor.bottom;
+      const top = below >= height + 8 || below >= anchor.top ? anchor.bottom : anchor.top - height;
+      return {
+        left: clamp((anchor.left + anchor.right - width) / 2, viewWidth - width),
+        top: clamp(top, viewHeight - height),
+      };
     }
 
     function matchingServers(session, filter, needle) {
@@ -794,12 +817,19 @@ window.__ModuleLoader__.load({
       };
     }
 
+    // Closing the native dialog and dismissing the floating sidebar can both focus the pill.
+    let restoringFocus = false;
+    function restoreFocus(action) {
+      restoringFocus = true;
+      try { action(); } finally { restoringFocus = false; }
+    }
+
     function McpModal({ onClose, sessionId, t }) {
       const dialogRef = React.useRef(null);
       React.useLayoutEffect(() => {
         const dialog = dialogRef.current;
         dialog.showModal();
-        return () => dialog.close();
+        return () => restoreFocus(() => dialog.close());
       }, []);
 
       return h('dialog', {
@@ -847,50 +877,145 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function HeaderButton({ sessionId, t = fallbackT }) {
+    function FolderIcon({ size, color }) {
+      return h('svg', {
+        'aria-hidden': true, width: size, height: size, viewBox: '0 0 16 16',
+        fill: 'none', stroke: color, strokeWidth: 1.3, strokeLinejoin: 'round',
+      }, h('path', { d: 'M1.5 4a1.5 1.5 0 0 1 1.5-1.5h3l1.8 2H13A1.5 1.5 0 0 1 14.5 6v6a1.5 1.5 0 0 1-1.5 1.5H3A1.5 1.5 0 0 1 1.5 12Z' }));
+    }
+
+    // Mount the document layer only while the preview is visible. No additional data subscription.
+    function StatusSummary({ anchor, scopes, t, open, dismiss, useDocumentPortal, useDocumentViewport }) {
+      const Portal = useDocumentPortal();
+      const { width, height } = useDocumentViewport();
+      const layer = React.useRef(null);
+      React.useLayoutEffect(() => {
+        const rect = anchor.current.getBoundingClientRect();
+        const node = layer.current;
+        node.style.maxHeight = summaryMaxHeight(rect, height) + 'px';
+        const box = node.getBoundingClientRect();
+        const pos = placeSummary(rect, box.width, box.height, width, height);
+        node.style.left = pos.left + 'px';
+        node.style.top = pos.top + 'px';
+      });
+      React.useLayoutEffect(() => {
+        const doc = anchor.current.ownerDocument;
+        const onScroll = e => { if (e.target.contains?.(anchor.current)) dismiss(); };
+        const unsubscribe = subscribeDialog(dismiss);
+        doc.addEventListener('scroll', onScroll, true);
+        doc.defaultView.addEventListener('blur', dismiss);
+        return () => {
+          unsubscribe();
+          doc.removeEventListener('scroll', onScroll, true);
+          doc.defaultView.removeEventListener('blur', dismiss);
+        };
+      }, [anchor, dismiss]);
+
+      const note = { display: 'block', paddingInlineStart: 21, color: C.muted, marginTop: 2 };
+      return h(Portal, {
+        onKeyDownCapture: e => {
+          if (e.key !== 'Escape') return;
+          e.preventDefault();
+          e.stopPropagation();
+          dismiss();
+        },
+      },
+        // Padding, not margin: the pointer can cross the gap without leaving the preview.
+        h('span', { ref: layer, style: {
+          position: 'fixed', zIndex: 1000, pointerEvents: 'auto',
+          display: 'flex', flexDirection: 'column', boxSizing: 'border-box', paddingBlock: 6,
+          width: Math.max(0, Math.min(248, width - 16)),
+        } },
+          h('button', {
+            type: 'button', tabIndex: -1, onClick: open, onMouseDown: e => e.preventDefault(),
+            style: {
+              display: 'block', width: '100%', boxSizing: 'border-box', minHeight: 0,
+              overflowY: 'auto', overflowWrap: 'anywhere', whiteSpace: 'normal', textAlign: 'start',
+              padding: '10px 12px', borderRadius: 10, border: '1px solid ' + C.border2, cursor: 'pointer',
+              background: C.bg1, color: C.text, boxShadow: '0 4px 16px var(--dsw-alias-bg-mask-1)',
+              fontFamily: 'inherit', fontSize: 12, lineHeight: '17px', fontVariantNumeric: 'tabular-nums',
+            },
+          },
+            h('span', { style: { display: 'flex', justifyContent: 'space-between', gap: 8, fontWeight: 600 } },
+              t('section.title'),
+              h('span', { style: { color: C.brand, fontWeight: 500 } }, t('button.details') + ' ›'),
+            ),
+            scopes.map(({ Icon, color, label, value, servers, detail, warning }) => h('span', {
+              key: label, style: { display: 'block', marginTop: 8, paddingTop: 7, borderTop: '1px solid ' + C.border },
+            },
+              h('span', { style: { display: 'flex', alignItems: 'center', gap: 7 } },
+                h(Icon, { size: 14, color }), label, h('strong', { style: { marginInlineStart: 'auto' } }, value),
+              ),
+              servers?.length ? h('span', { style: { ...note, display: '-webkit-box', WebkitBoxOrient: 'vertical',
+                WebkitLineClamp: 2, overflow: 'hidden' } }, servers.map(s => s.name).join(' · ')) : null,
+              detail ? h('span', { style: note }, detail) : null,
+              warning ? h('span', { style: { ...note, color: C.warn } }, warning) : null,
+            )),
+          ),
+        ),
+      );
+    }
+
+    function HeaderButton({ sessionId, t = fallbackT, useDocumentPortal, useDocumentViewport }) {
       const { data, error } = useMcpStatus(sessionId, 5000);
       const host = useHostConnections();
       const counts = summarize(data, host);
+      const values = connectionValues(counts, host, error);
       const preview = data?.sessions[0]?.preview;
-      const labels = connectionLabels(counts, host, error, t);
       const warning = error || (data?.sessions.some(s => s.configError) && 'configError');
-      const color = warning || host?.error || counts.abnormal ? C.warn
-        : counts.dsh || counts.project ? C.ok : counts.sleeping ? C.brand : C.idle;
-      const info = [t('section.title')];
-      if (counts.dsh !== null) info.push(t('scope.dsh') + ' ' + counts.dsh);
-      else info.push(t(!host ? 'scope.projectOnly' : host.loading ? 'scope.dshLoading' : 'scope.dshError'));
-      if (data) info.push(t('summary.projectConnected') + ' ' + counts.project);
-      else if (!error) info.push(t('loading'));
+      const scopes = [];
+      if (host) scopes.push({
+        Icon: ServerIcon, label: t('scope.dsh'), value: values.dsh, servers: host.servers,
+        color: host.error ? C.warn : counts.dsh ? C.ok : C.idle,
+        detail: host.loading && t('scope.dshLoading'), warning: host.error && t('scope.dshError'),
+      });
+      const info = [];
+      if (!host) info.push(t('scope.projectOnly'));
+      if (!data && !error) info.push(t('loading'));
       if (preview) info.push(t('summary.preview'));
       if (counts.sleeping) info.push(t('filter.sleeping') + ' ' + counts.sleeping);
       if (counts.abnormal) info.push(t('filter.abnormal') + ' ' + counts.abnormal);
       if (data && !preview) info.push(t('summary.loaded') + ' ' + counts.loaded + ' / ' + counts.tools);
       if (counts.retained) info.push(t('summary.asleep') + ' ' + counts.retained);
-      if (warning) info.push(t(warning));
-      if (data && error) info.push(t('stale'));
-      const description = info.join(' · ');
+      scopes.push({
+        Icon: FolderIcon, label: t('summary.projectConnected'), value: values.project, detail: info.join(' · '),
+        color: warning || counts.abnormal ? C.warn : counts.project ? C.ok : counts.sleeping ? C.brand : C.idle,
+        warning: warning && t(warning) + (data && error ? ' ' + t('stale') : ''),
+      });
+      const description = [t('section.title'), ...scopes.flatMap(s => [s.label + ' ' + s.value, s.detail, s.warning]),
+        t('button.details')].filter(Boolean).join(' · ');
 
-      return h('button', {
-        id: headerId(sessionId), type: 'button', 'aria-label': description, 'aria-haspopup': 'dialog',
-        title: [description, host?.servers?.length ? 'DSH: ' + host.servers.map(s => s.name).join(', ') : null,
-          t('button.tooltip')].filter(Boolean).join('\n'),
-        onClick: () => setDialogSession(sessionId),
-        style: {
-          display: 'inline-flex', alignItems: 'center', gap: 2, height: 24, padding: '0 4px',
-          borderRadius: 999, border: '1px solid ' + C.border, background: C.bg2,
-          fontFamily: 'inherit', fontSize: 11, fontWeight: 500, fontVariantNumeric: 'tabular-nums',
-          lineHeight: '14px', color: C.text, cursor: 'pointer', whiteSpace: 'nowrap',
-        },
+      const anchor = React.useRef(null);
+      const [visible, setVisible] = React.useState(false);
+      const dismiss = React.useCallback(() => setVisible(false), []);
+      React.useLayoutEffect(dismiss, [sessionId, dismiss]);
+      const show = () => { if (dialogSession === null && !restoringFocus) setVisible(true); };
+      const open = () => {
+        restoreFocus(() => anchor.current.focus({ preventScroll: true }));
+        setDialogSession(sessionId);
+      };
+
+      // Portal events share this React ancestor with the trigger, but not its click handler.
+      return h('span', {
+        style: { display: 'inline-flex' },
+        onPointerEnter: e => { if (e.pointerType === 'mouse' && !e.buttons) show(); },
+        onPointerLeave: dismiss,
       },
-        h(ServerIcon, { size: 12, color }),
-        labels.map((label, i) => h('span', {
-          key: i, style: i ? { borderInlineStart: '1px solid ' + C.border2, paddingInlineStart: 3 } : undefined,
-        }, label)),
-        counts.sleeping ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 1, color: C.muted } },
-          h('svg', { 'aria-hidden': true, width: 10, height: 10, viewBox: '0 0 16 16', fill: 'currentColor' },
-            h('path', { d: 'M13.8 10.4A6.3 6.3 0 0 1 5.6 2.2a6.3 6.3 0 1 0 8.2 8.2Z' })),
-          counts.sleeping,
-        ) : null,
+        h('button', {
+          ref: anchor, id: headerId(sessionId), type: 'button', 'aria-label': description, 'aria-haspopup': 'dialog',
+          onClick: open, onBlur: dismiss,
+          onFocus: e => { if (e.currentTarget.matches(':focus-visible')) show(); },
+          style: {
+            display: 'inline-flex', alignItems: 'center', gap: 5, height: 24, padding: '0 5px',
+            borderRadius: 999, border: '1px solid ' + (visible ? C.border2 : C.border), background: C.bg2,
+            fontFamily: 'inherit', fontSize: 12, fontWeight: 500, fontVariantNumeric: 'tabular-nums',
+            lineHeight: '14px', color: C.text, cursor: 'pointer', whiteSpace: 'nowrap',
+          },
+        }, scopes.map(({ Icon, color, label, value }, i) => h('span', {
+          key: label, style: { display: 'inline-flex', alignItems: 'center', gap: 3,
+            borderInlineStart: i ? '1px solid ' + C.border2 : undefined, paddingInlineStart: i ? 5 : 0 },
+        }, h(Icon, { size: 13, color }), value))),
+        visible ? h(StatusSummary, { anchor, scopes, t, open, dismiss, useDocumentPortal, useDocumentViewport }) : null,
       );
     }
 
@@ -920,7 +1045,7 @@ window.__ModuleLoader__.load({
           onClick: () => {
             // The overlay row disappears. Let the dialog restore focus to this session's pill.
             if (presentation === 'overlay') {
-              document.getElementById(headerId(sessionId))?.focus({ preventScroll: true });
+              restoreFocus(() => document.getElementById(headerId(sessionId))?.focus({ preventScroll: true }));
             }
             dismissOverlay();
             setDialogSession(sessionId);
